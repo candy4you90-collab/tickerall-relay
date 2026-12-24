@@ -1,0 +1,548 @@
+'use strict';
+/*
+ * TickerAll always-on price relay.
+ *
+ * One permanent WebSocket to TickerAll (MT5 broker feed, read-only),
+ * tick cache in memory, secret-protected HTTP quote/candle endpoints.
+ * Designed to run on an always-on host (Northflank, VPS, Railway, Fly)
+ * so a serverless app can fetch broker bid/ask without opening its own
+ * stream per request.
+ *
+ * No orders are ever placed, changed, or closed. The TickerAll key and
+ * broker password live only in this service's environment variables and
+ * are never returned by any endpoint or written to logs.
+ */
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const TICKERALL_BASE = 'https://api.tickerall.com';
+const TICKERALL_WS = 'wss://api.tickerall.com/v1/stream';
+const DEFAULT_SYMBOLS =
+  'EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF,NZDUSD,EURGBP,EURJPY,' +
+  'GBPJPY,XAUUSD,XAGUSD,NAS100,SPX500,US30,USOIL,UKOIL,BTCUSD,ETHUSD';
+
+function config(env = process.env) {
+  return {
+    key: env.TICKERALL_KEY || '',
+    accountId: env.TICKERALL_ACCOUNT_ID || '',
+    broker: (env.BROKER || 'mt5').toLowerCase(),
+    server: env.BROKER_SERVER || '',
+    account: env.BROKER_ACCOUNT || '',
+    password: env.BROKER_PASSWORD || '',
+    symbols: (env.SYMBOLS || DEFAULT_SYMBOLS)
+      .split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+    relaySecret: env.RELAY_SECRET || '',
+    port: Number(env.PORT) || 8080,
+  };
+}
+
+/* ---------------- state ---------------- */
+const state = {
+  startedAt: Date.now(),
+  accountId: null,
+  isDemo: null,
+  sessionAt: 0,
+  sessionInflight: null,
+  ws: null,
+  wsOpen: false,
+  reconnectAttempt: 0,
+  reconnectTimer: null,
+  reloginInflight: null,
+  lastFrameType: null,
+  lastFrameCode: null,
+  lastFrameAt: 0,
+  lastTickAt: 0,
+  alwaysHot: null,
+  ticks: new Map(), // brokerSymbol -> {bid,ask,spread,timestamp,seq,receivedAt}
+  seqRuns: new Map(), // brokerSymbol -> {epoch, seq, ended:[]}
+  candleCache: new Map(), // key -> {at, body}
+  stopping: false,
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(...args) {
+  console.log(new Date().toISOString(), '[relay]', ...args);
+}
+function scrub(text, cfg) {
+  let s = String(text == null ? '' : text);
+  for (const secret of [cfg.key, cfg.password, cfg.relaySecret]) {
+    if (secret) s = s.split(secret).join('[redacted]');
+  }
+  return s.slice(0, 500);
+}
+
+/* ---------------- TickerAll REST ---------------- */
+async function taFetch(cfg, path, opts = {}, retried = false, fetchImpl = fetch) {
+  if (!cfg.key) throw new Error('TICKERALL_KEY not configured');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  let r, text;
+  try {
+    r = await fetchImpl(TICKERALL_BASE + path, {
+      method: opts.method || 'GET',
+      headers: {
+        Authorization: 'Bearer ' + cfg.key,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: ctl.signal,
+    });
+    text = await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+  let data;
+  try { data = JSON.parse(text); } catch { data = {}; }
+  if (!r.ok) {
+    const code = data.error || data.code || 'HTTP_' + r.status;
+    const notHot = r.status === 409 || /NOT_HOT/.test(String(code));
+    if (!retried && notHot && !opts.noRelogin && !path.startsWith('/v1/sessions')) {
+      const sess = await ensureSession(cfg, true, fetchImpl);
+      const retryPath = path.replace(
+        /\/v1\/accounts\/[^/]+\//,
+        '/v1/accounts/' + encodeURIComponent(sess.accountId) + '/'
+      );
+      return taFetch(cfg, retryPath, opts, true, fetchImpl);
+    }
+    const err = new Error(
+      'TickerAll upstream ' + r.status + ' ' + code + ': ' +
+      scrub(data.message || text, cfg)
+    );
+    err.status = r.status;
+    err.code = code;
+    err.body = scrub(text, cfg);
+    log('upstream error', JSON.stringify({ status: r.status, code, body: err.body }));
+    throw err;
+  }
+  return data;
+}
+
+async function pollHot(cfg, accountId, fetchImpl = fetch) {
+  // After a session POST the broker connection may take seconds to go
+  // hot; subscribing before that yields silence instead of an error.
+  for (let i = 0; i < 15; i++) {
+    try {
+      const d = await taFetch(
+        cfg, '/v1/accounts/' + encodeURIComponent(accountId),
+        { noRelogin: true }, false, fetchImpl
+      );
+      const s = String(
+        d.status || d.state || d.connectionStatus || ''
+      ).toLowerCase();
+      if (d.connected === true || d.hot === true || d.isHot === true ||
+          /connected|online|hot|live|ready/.test(s)) {
+        return s || 'connected';
+      }
+      if (i === 0) log('account status:', s || 'unknown-shape');
+    } catch (e) {
+      if (e.status === 404) return 'unknown'; // proceed; stream will tell us
+      log('hot poll:', scrub(e.message, cfg));
+    }
+    await sleep(1000);
+  }
+  return 'poll-timeout';
+}
+
+async function tryAlwaysHot(cfg, accountId, fetchImpl = fetch) {
+  // Read-only keys may call this per docs. Payload shape is not fully
+  // documented; try the obvious shapes, record the result, never fatal.
+  const shapes = [{ alwaysHot: true }, { enabled: true }, { hot: true }];
+  for (const body of shapes) {
+    try {
+      await taFetch(
+        cfg,
+        '/v1/accounts/' + encodeURIComponent(accountId) + '/always-hot',
+        { method: 'PATCH', body, noRelogin: true }, false, fetchImpl
+      );
+      state.alwaysHot = { ok: true, at: Date.now() };
+      log('always-hot enabled');
+      return state.alwaysHot;
+    } catch (e) {
+      state.alwaysHot = {
+        ok: false, status: e.status || null, code: e.code || null,
+        message: scrub(e.message, cfg), at: Date.now(),
+      };
+      if (e.status !== 400) break; // only payload-shape errors are retryable
+    }
+  }
+  log('always-hot not enabled:', JSON.stringify(state.alwaysHot));
+  return state.alwaysHot;
+}
+
+async function ensureSession(cfg, force = false, fetchImpl = fetch) {
+  if (state.sessionInflight) return state.sessionInflight;
+  const promise = (async () => {
+    if (!force && state.accountId) {
+      return { accountId: state.accountId, isDemo: state.isDemo };
+    }
+    if (!force && cfg.accountId) {
+      state.accountId = cfg.accountId;
+      state.sessionAt = Date.now();
+      log('attaching to existing account id (…' + cfg.accountId.slice(-4) + ')');
+      return { accountId: state.accountId, isDemo: null };
+    }
+    if (!(cfg.server && cfg.account && cfg.password)) {
+      throw new Error(
+        'No TICKERALL_ACCOUNT_ID and broker credentials ' +
+        '(BROKER_SERVER/BROKER_ACCOUNT/BROKER_PASSWORD) not configured'
+      );
+    }
+    const d = await taFetch(cfg, '/v1/sessions', {
+      method: 'POST',
+      body: {
+        broker: cfg.broker || 'mt5',
+        server: cfg.server,
+        account: isFinite(+cfg.account) ? +cfg.account : cfg.account,
+        password: cfg.password,
+      },
+    }, false, fetchImpl);
+    if (!d.accountId) throw new Error('TickerAll session returned no accountId');
+    state.accountId = d.accountId;
+    state.isDemo = d.isDemo != null ? !!d.isDemo : null;
+    state.sessionAt = Date.now();
+    log('session created, account …' + String(d.accountId).slice(-4),
+        'isDemo=' + state.isDemo);
+    const status = await pollHot(cfg, d.accountId, fetchImpl);
+    log('account hot poll result:', status);
+    await tryAlwaysHot(cfg, d.accountId, fetchImpl);
+    return { accountId: state.accountId, isDemo: state.isDemo };
+  })().finally(() => {
+    if (state.sessionInflight === promise) state.sessionInflight = null;
+  });
+  state.sessionInflight = promise;
+  return promise;
+}
+
+/* ---------------- tick handling ---------------- */
+function acceptTick(frame) {
+  if (!frame || (frame.type !== 'tick' && frame.stale !== true)) return null;
+  const symbol = String(frame.symbol || '').toUpperCase();
+  const bid = +frame.bid, ask = +frame.ask;
+  if (!symbol || !isFinite(bid) || !isFinite(ask)) return null;
+  // Sequence gap/reset handling per TickerAll docs.
+  if (frame.seq != null && frame.seqEpoch != null) {
+    let run = state.seqRuns.get(symbol);
+    if (run && run.ended.includes(frame.seqEpoch)) return null; // old run
+    if (run && frame.seqEpoch !== run.epoch) {
+      run.ended.push(run.epoch);
+      if (run.ended.length > 8) run.ended.shift();
+      run.epoch = frame.seqEpoch;
+      run.seq = frame.seq - 1;
+      log('tick numbering restarted for', symbol);
+    }
+    if (!run) {
+      run = { epoch: frame.seqEpoch, seq: frame.seq - 1, ended: [] };
+      state.seqRuns.set(symbol, run);
+    }
+    if (frame.seq <= run.seq) return null; // duplicate / not newer
+    if (frame.seq > run.seq + 1) {
+      log('tick gap', symbol, 'missed', frame.seq - run.seq - 1);
+    }
+    run.seq = frame.seq;
+  }
+  let ts = frame.ts != null ? +frame.ts
+    : frame.timestamp != null
+      ? (typeof frame.timestamp === 'string'
+          ? Date.parse(frame.timestamp) : +frame.timestamp)
+      : Date.now();
+  if (ts > 0 && ts < 1e12) ts *= 1000;
+  const tick = {
+    symbol, bid, ask, spread: ask - bid,
+    timestamp: ts || Date.now(),
+    seq: frame.seq != null ? frame.seq : null,
+    staleFrame: frame.stale === true,
+    receivedAt: Date.now(),
+  };
+  state.ticks.set(symbol, tick);
+  state.lastTickAt = tick.receivedAt;
+  return tick;
+}
+
+function quoteView(tick, now = Date.now()) {
+  if (!tick) return null;
+  const ageSec = Math.max(0, Math.round((now - tick.timestamp) / 1000));
+  return {
+    symbol: tick.symbol,
+    bid: tick.bid,
+    ask: tick.ask,
+    spread: tick.spread,
+    last: (tick.bid + tick.ask) / 2,
+    timestamp: tick.timestamp,
+    ageSec,
+    seq: tick.seq,
+    staleFrame: !!tick.staleFrame,
+    provider: 'TickerAll (MT5 broker)',
+    status: ageSec <= 30 ? 'REAL-TIME' : 'STALE',
+  };
+}
+
+/* ---------------- WebSocket stream ---------------- */
+function backoffMs(attempt) {
+  return Math.min(30000, 1000 * Math.pow(2, Math.min(attempt, 5))) +
+    Math.floor(Math.random() * 500);
+}
+
+function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
+  if (state.stopping) return;
+  if (typeof WebSocketImpl === 'undefined') {
+    log('FATAL: global WebSocket unavailable; use Node >= 22');
+    return;
+  }
+  ensureSession(cfg).then((sess) => {
+    if (state.stopping) return;
+    const ws = new WebSocketImpl(
+      TICKERALL_WS + '?token=' + encodeURIComponent(cfg.key)
+    );
+    state.ws = ws;
+    state.wsOpen = false;
+
+    ws.addEventListener('open', () => {
+      state.wsOpen = true;
+      state.reconnectAttempt = 0;
+      log('stream open; subscribing', cfg.symbols.length, 'symbols');
+      ws.send(JSON.stringify({
+        type: 'subscribe',
+        channels: [{
+          kind: 'ticks',
+          accountId: sess.accountId,
+          symbols: cfg.symbols,
+        }],
+      }));
+    });
+
+    ws.addEventListener('message', (ev) => {
+      let frame;
+      try { frame = JSON.parse(String(ev.data)); } catch {
+        state.lastFrameType = 'non-json';
+        state.lastFrameAt = Date.now();
+        return;
+      }
+      state.lastFrameType = frame.type || (frame.stale ? 'stale-tick' : 'unknown');
+      state.lastFrameCode = frame.code || frame.error || null;
+      state.lastFrameAt = Date.now();
+
+      if (frame.type === 'tick' || frame.stale === true) {
+        acceptTick(frame);
+        return;
+      }
+      if (frame.type === 'error' || frame.code) {
+        const code = String(frame.code || frame.error || 'STREAM_ERROR');
+        log('stream error frame', code, scrub(frame.message || '', cfg));
+        if (/NOT_HOT/.test(code)) {
+          // Cooled session: relogin once, then reconnect + resubscribe.
+          try { ws.close(); } catch {}
+          reloginAndReconnect(cfg, WebSocketImpl);
+        } else if (code === 'STREAM_DROPPED' || code === 'INTERNAL') {
+          try { ws.close(); } catch {} // close handler reconnects
+        }
+        return;
+      }
+      // subscribed / ack / event frames: recorded above, nothing to do.
+      if (frame.type === 'subscribed' || frame.type === 'ack') {
+        log('subscribe acknowledged');
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      log('stream websocket error event');
+    });
+
+    ws.addEventListener('close', (ev) => {
+      state.wsOpen = false;
+      if (state.ws === ws) state.ws = null;
+      if (state.stopping) return;
+      const wait = backoffMs(state.reconnectAttempt++);
+      log('stream closed', ev && ev.code, 'reconnecting in', wait, 'ms');
+      state.reconnectTimer = setTimeout(
+        () => connectStream(cfg, WebSocketImpl), wait
+      );
+      if (state.reconnectTimer.unref) state.reconnectTimer.unref();
+    });
+  }).catch((e) => {
+    log('session failed:', scrub(e.message, cfg));
+    if (state.stopping) return;
+    const wait = backoffMs(state.reconnectAttempt++);
+    state.reconnectTimer = setTimeout(
+      () => connectStream(cfg, WebSocketImpl), wait
+    );
+    if (state.reconnectTimer.unref) state.reconnectTimer.unref();
+  });
+}
+
+function reloginAndReconnect(cfg, WebSocketImpl = globalThis.WebSocket) {
+  if (state.reloginInflight) return state.reloginInflight;
+  state.accountId = cfg.accountId || null; // force fresh session if no fixed id
+  const promise = ensureSession(cfg, !cfg.accountId)
+    .catch((e) => log('relogin failed:', scrub(e.message, cfg)))
+    .finally(() => {
+      state.reloginInflight = null;
+      if (!state.stopping) connectStream(cfg, WebSocketImpl);
+    });
+  state.reloginInflight = promise;
+  return promise;
+}
+
+/* ---------------- HTTP API ---------------- */
+function secretOk(req, cfg) {
+  if (!cfg.relaySecret) return false; // fail closed: no secret, no prices
+  const given = String(req.headers['x-relay-secret'] || '');
+  const a = Buffer.from(given);
+  const b = Buffer.from(cfg.relaySecret);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(text),
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+async function handleCandles(cfg, url, res, fetchImpl = fetch) {
+  const symbol = String(url.searchParams.get('symbol') || '').toUpperCase();
+  const timeframe = String(url.searchParams.get('timeframe') || 'H1').toUpperCase();
+  const hours = Math.min(175200, Math.max(1,
+    Number(url.searchParams.get('hours')) || 168));
+  if (!symbol) return sendJson(res, 400, { error: 'symbol required' });
+  const cacheKey = symbol + '|' + timeframe + '|' + hours;
+  const hit = state.candleCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 30000) {
+    return sendJson(res, 200, { ...hit.body, cached: true });
+  }
+  const sess = await ensureSession(cfg, false, fetchImpl);
+  const qs = 'symbol=' + encodeURIComponent(symbol) +
+    '&timeframe=' + encodeURIComponent(timeframe) +
+    '&hours=' + hours;
+  const d = await taFetch(
+    cfg,
+    '/v1/accounts/' + encodeURIComponent(sess.accountId) + '/candles?' + qs,
+    {}, false, fetchImpl
+  );
+  const body = {
+    symbol: d.symbol || symbol,
+    timeframe,
+    provider: 'TickerAll (MT5 broker)',
+    candles: d.candles || [],
+    coverage: d.coverage || null,
+    truncated: d.truncated === true,
+    timestamp: Date.now(),
+  };
+  state.candleCache.set(cacheKey, { at: Date.now(), body });
+  if (state.candleCache.size > 200) {
+    state.candleCache.delete(state.candleCache.keys().next().value);
+  }
+  return sendJson(res, 200, body);
+}
+
+function createServer(cfg, deps = {}) {
+  const fetchImpl = deps.fetch || fetch;
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname === '/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'tickerall-relay',
+          uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
+          streamOpen: state.wsOpen,
+          symbolsSubscribed: cfg.symbols.length,
+          symbolsWithTicks: state.ticks.size,
+          lastTickAgeSec: state.lastTickAt
+            ? Math.round((Date.now() - state.lastTickAt) / 1000) : null,
+          lastFrameType: state.lastFrameType,
+          lastFrameCode: state.lastFrameCode,
+          accountAttached: !!state.accountId,
+          sessionAgeSec: state.sessionAt
+            ? Math.round((Date.now() - state.sessionAt) / 1000) : null,
+          alwaysHot: state.alwaysHot,
+          configured: {
+            key: !!cfg.key,
+            accountId: !!cfg.accountId,
+            credentials: !!(cfg.server && cfg.account && cfg.password),
+            relaySecret: !!cfg.relaySecret,
+          },
+        });
+      }
+      if (!secretOk(req, cfg)) {
+        return sendJson(res, 401, {
+          error: 'unauthorized: send header x-relay-secret',
+        });
+      }
+      if (url.pathname === '/quote') {
+        const symbol = String(url.searchParams.get('symbol') || '').toUpperCase();
+        const view = quoteView(state.ticks.get(symbol));
+        if (!view) {
+          return sendJson(res, 404, {
+            error: 'no tick yet for ' + symbol,
+            symbol,
+            subscribed: cfg.symbols.includes(symbol),
+            streamOpen: state.wsOpen,
+          });
+        }
+        return sendJson(res, 200, view);
+      }
+      if (url.pathname === '/quotes') {
+        const list = String(url.searchParams.get('symbols') || '')
+          .split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+        const symbols = list.length ? list : cfg.symbols;
+        const quotes = {};
+        const missing = [];
+        for (const s of symbols) {
+          const view = quoteView(state.ticks.get(s));
+          if (view) quotes[s] = view; else missing.push(s);
+        }
+        return sendJson(res, 200, {
+          quotes, missing, timestamp: Date.now(),
+          provider: 'TickerAll (MT5 broker)',
+        });
+      }
+      if (url.pathname === '/candles') {
+        return await handleCandles(cfg, url, res, fetchImpl);
+      }
+      return sendJson(res, 404, { error: 'not found' });
+    } catch (e) {
+      log('request error:', scrub(e.message, cfg));
+      return sendJson(res, e.status || 502, {
+        error: scrub(e.message, cfg),
+        code: e.code || null,
+        upstreamStatus: e.status || null,
+      });
+    }
+  });
+}
+
+function main() {
+  const cfg = config();
+  if (!cfg.key) log('WARNING: TICKERALL_KEY not set; stream will fail');
+  if (!cfg.relaySecret) {
+    log('WARNING: RELAY_SECRET not set; price endpoints fail closed (401)');
+  }
+  const server = createServer(cfg);
+  server.listen(cfg.port, () => {
+    log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
+  });
+  connectStream(cfg);
+
+  const shutdown = (signal) => {
+    log('shutdown', signal);
+    state.stopping = true;
+    if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+    try { if (state.ws) state.ws.close(); } catch {}
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+if (require.main === module) main();
+
+module.exports = {
+  config, state, acceptTick, quoteView, secretOk, backoffMs,
+  ensureSession, taFetch, createServer, connectStream, DEFAULT_SYMBOLS,
+};

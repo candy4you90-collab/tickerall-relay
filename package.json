@@ -1,0 +1,1 @@
+{"description":"Always-on TickerAll (MT5 broker) price relay: one permanent WebSocket, tick cache, secret-protected quote/candle endpoints.","engines":{"node":">=20"},"license":"MIT","main":"server.js","name":"tickerall-relay","scripts":{"start":"node server.js","test":"node --test test/relay.test.js"},"type":"commonjs","version":"1.0.0"}
