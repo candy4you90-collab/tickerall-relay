@@ -21,6 +21,9 @@ function resetState() {
   relay.state.lastAck = null;
   relay.state.unknownSymbols = null;
   relay.state.alwaysHot = null;
+  relay.state.alwaysHotBlocked = false;
+  relay.state.watchdogDelay = relay.NO_TICK_WATCHDOG_MS;
+  relay.state.watchdogFires = 0;
 }
 
 async function withServer(fn) {
@@ -238,4 +241,77 @@ test('subscribe ack is recorded for diagnosis', () => {
 test('no-tick watchdog is exported and bounded', () => {
   assert.strictEqual(relay.NO_TICK_WATCHDOG_MS, 20000);
   assert.strictEqual(typeof relay.armNoTickWatchdog, 'function');
+});
+
+test('watchdog backoff doubles and caps at five minutes', () => {
+  assert.strictEqual(relay.nextWatchdogDelay(20000), 40000);
+  assert.strictEqual(relay.nextWatchdogDelay(80000), 160000);
+  assert.strictEqual(relay.nextWatchdogDelay(160000), 300000);
+  assert.strictEqual(relay.nextWatchdogDelay(300000), 300000);
+  assert.strictEqual(relay.MAX_WATCHDOG_MS, 300000);
+});
+
+test('a tick resets the watchdog backoff to 20s', () => {
+  resetState();
+  relay.state.watchdogDelay = 300000;
+  relay.acceptTick({
+    type: 'tick', symbol: 'EURUSD', bid: 1.1, ask: 1.1001,
+    ts: Date.now(), seq: 1, seqEpoch: 'e1',
+  });
+  assert.strictEqual(relay.state.watchdogDelay, relay.NO_TICK_WATCHDOG_MS);
+});
+
+test('re-arming on a hot account does not log in again', async () => {
+  resetState();
+  relay.state.accountId = 'acc_test1234';
+  relay.state.stopping = true; // keep connectStream from opening a socket
+  const calls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    calls.push((opts.method || 'GET').toUpperCase() + ' ' + new URL(url).pathname);
+    return jsonResponse({ status: 'online', hot: true });
+  };
+  await relay.rewarmOrReconnect(CFG, undefined, fetchImpl);
+  relay.state.stopping = false;
+  assert.ok(!calls.includes('POST /v1/sessions'),
+    'a hot account must never be logged in again just because the market is quiet');
+  assert.ok(calls.includes('GET /v1/accounts/acc_test1234'));
+});
+
+test('re-arming on a cold account re-warms with a session', async () => {
+  resetState();
+  relay.state.accountId = 'acc_test1234';
+  relay.state.stopping = true;
+  const calls = [];
+  let hot = false;
+  const fetchImpl = async (url, opts = {}) => {
+    const p = new URL(url).pathname;
+    const m = (opts.method || 'GET').toUpperCase();
+    calls.push(m + ' ' + p);
+    if (p === '/v1/accounts/acc_test1234' && m === 'GET') {
+      return jsonResponse({ status: hot ? 'online' : 'offline', hot });
+    }
+    if (p === '/v1/sessions') {
+      hot = true;
+      return jsonResponse({ accountId: 'acc_test1234' });
+    }
+    if (p.endsWith('/always-hot')) return jsonResponse({}, 403);
+    return jsonResponse({}, 404);
+  };
+  await relay.rewarmOrReconnect(CFG, undefined, fetchImpl);
+  relay.state.stopping = false;
+  assert.ok(calls.includes('POST /v1/sessions'));
+});
+
+test('always-hot is not asked again after a tier refusal', async () => {
+  resetState();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return jsonResponse({ error: 'ALWAYS_HOT_TIER_REQUIRED' }, 403);
+  };
+  await relay.tryAlwaysHot(CFG, 'acc_test1234', fetchImpl);
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(relay.state.alwaysHotBlocked, true);
+  await relay.tryAlwaysHot(CFG, 'acc_test1234', fetchImpl);
+  assert.strictEqual(calls, 1, 'no further attempts once the tier refused it');
 });

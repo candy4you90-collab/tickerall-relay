@@ -53,12 +53,14 @@ const state = {
   lastFrameAt: 0,
   lastTickAt: 0,
   alwaysHot: null,
+  alwaysHotBlocked: false, // tier does not include always-hot: stop asking
   accountHot: null, // live connection state from GET /v1/accounts/:id
   accountStatus: null, // "online" / "offline" / "error ..."
   lastAck: null, // scrubbed subscribe ack body, for diagnosing silence
   unknownSymbols: null, // symbols the ack flagged, if it says
   watchdogTimer: null,
   watchdogFires: 0,
+  watchdogDelay: 20000, // grows while nothing ticks, resets on a tick
   ticks: new Map(), // brokerSymbol -> {bid,ask,spread,timestamp,seq,receivedAt}
   seqRuns: new Map(), // brokerSymbol -> {epoch, seq, ended:[]}
   candleCache: new Map(), // key -> {at, body}
@@ -156,6 +158,10 @@ async function pollHot(cfg, accountId, fetchImpl = fetch) {
 async function tryAlwaysHot(cfg, accountId, fetchImpl = fetch) {
   // Read-only keys may call this per docs. Payload shape is not fully
   // documented; try the obvious shapes, record the result, never fatal.
+  // A plan without always-hot answers 403 ALWAYS_HOT_TIER_REQUIRED: that will
+  // not change while the process runs, so stop asking instead of failing on
+  // every re-warm.
+  if (state.alwaysHotBlocked) return state.alwaysHot;
   const shapes = [{ alwaysHot: true }, { enabled: true }, { hot: true }];
   for (const body of shapes) {
     try {
@@ -172,6 +178,11 @@ async function tryAlwaysHot(cfg, accountId, fetchImpl = fetch) {
         ok: false, status: e.status || null, code: e.code || null,
         message: scrub(e.message, cfg), at: Date.now(),
       };
+      if (String(e.code || '').includes('ALWAYS_HOT_TIER_REQUIRED')) {
+        state.alwaysHotBlocked = true;
+        log('always-hot not available on this plan; not asking again');
+        return state.alwaysHot;
+      }
       if (e.status !== 400) break; // only payload-shape errors are retryable
     }
   }
@@ -302,6 +313,7 @@ function acceptTick(frame) {
   };
   state.ticks.set(symbol, tick);
   state.lastTickAt = tick.receivedAt;
+  state.watchdogDelay = NO_TICK_WATCHDOG_MS; // ticks are flowing again
   return tick;
 }
 
@@ -330,20 +342,58 @@ function backoffMs(attempt) {
 }
 
 const NO_TICK_WATCHDOG_MS = 20000;
+const MAX_WATCHDOG_MS = 300000; // 5 minutes
+
+function nextWatchdogDelay(current) {
+  return Math.min(MAX_WATCHDOG_MS, Math.max(NO_TICK_WATCHDOG_MS, current * 2));
+}
+
+// Re-arm the stream without logging in again when the broker connection is
+// still hot: a silent market is not a dead session. A cold account gets a real
+// POST /v1/sessions, which is the only thing that warms it.
+async function rewarmOrReconnect(cfg, WebSocketImpl = globalThis.WebSocket,
+  fetchImpl = fetch) {
+  if (state.reloginInflight) return state.reloginInflight;
+  const promise = (async () => {
+    let hot = false;
+    if (state.accountId) {
+      hot = await accountHotState(cfg, state.accountId, fetchImpl);
+    }
+    if (!hot && cfg.server && cfg.account && cfg.password) {
+      log('account cold on re-arm; re-warming with POST /v1/sessions');
+      state.accountId = null;
+      await ensureSession(cfg, true, fetchImpl)
+        .catch((e) => log('re-warm failed:', scrub(e.message, cfg)));
+    } else if (hot) {
+      log('account still hot on re-arm; reconnecting the stream only');
+    }
+    if (!state.stopping) connectStream(cfg, WebSocketImpl);
+  })().finally(() => {
+    if (state.reloginInflight === promise) state.reloginInflight = null;
+  });
+  state.reloginInflight = promise;
+  return promise;
+}
 
 function armNoTickWatchdog(cfg, ws, WebSocketImpl) {
   if (state.watchdogTimer) clearTimeout(state.watchdogTimer);
+  const delay = state.watchdogDelay || NO_TICK_WATCHDOG_MS;
   state.watchdogTimer = setTimeout(() => {
     if (state.stopping || state.ws !== ws) return;
     if (state.lastTickAt && Date.now() - state.lastTickAt < NO_TICK_WATCHDOG_MS) {
+      // Ticks are flowing: keep a cheap periodic check so a socket that dies
+      // silently is still noticed, but never touch the connection.
+      state.watchdogDelay = NO_TICK_WATCHDOG_MS;
+      armNoTickWatchdog(cfg, ws, WebSocketImpl);
       return;
     }
     state.watchdogFires += 1;
-    log('no ticks', NO_TICK_WATCHDOG_MS / 1000 +
-      's after subscribe; re-warming the session');
+    state.watchdogDelay = nextWatchdogDelay(delay);
+    log('no ticks', delay / 1000 + 's after subscribe; next check in',
+      state.watchdogDelay / 1000 + 's');
     try { ws.close(); } catch {}
-    reloginAndReconnect(cfg, WebSocketImpl);
-  }, NO_TICK_WATCHDOG_MS);
+    rewarmOrReconnect(cfg, WebSocketImpl);
+  }, delay);
   if (state.watchdogTimer.unref) state.watchdogTimer.unref();
 }
 
@@ -416,7 +466,9 @@ function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
       }
       // subscribed / ack / event frames: recorded above, nothing to do.
       if (frame.type === 'subscribed' || frame.type === 'ack') {
-        state.lastAck = scrub(JSON.stringify(frame), cfg);
+        let ack = scrub(JSON.stringify(frame), cfg);
+        if (state.accountId) ack = ack.split(state.accountId).join('[account]');
+        state.lastAck = ack;
         const unk = frame.unknown || frame.unknownSymbols ||
           frame.rejected || frame.invalid || null;
         if (unk) state.unknownSymbols = unk;
@@ -547,6 +599,8 @@ function createServer(cfg, deps = {}) {
           lastAck: state.lastAck,
           unknownSymbols: state.unknownSymbols,
           noTickWatchdogFires: state.watchdogFires,
+          noTickWatchdogDelaySec: Math.round(
+            (state.watchdogDelay || NO_TICK_WATCHDOG_MS) / 1000),
           configured: {
             key: !!cfg.key,
             accountId: !!cfg.accountId,
@@ -631,6 +685,7 @@ if (require.main === module) main();
 
 module.exports = {
   config, state, acceptTick, quoteView, secretOk, backoffMs,
-  ensureSession, accountHotState, taFetch, createServer, connectStream,
-  armNoTickWatchdog, DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS,
+  ensureSession, accountHotState, tryAlwaysHot, taFetch, createServer, connectStream,
+  armNoTickWatchdog, rewarmOrReconnect, nextWatchdogDelay,
+  DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS, MAX_WATCHDOG_MS,
 };
