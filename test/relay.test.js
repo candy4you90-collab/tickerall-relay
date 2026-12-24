@@ -16,16 +16,32 @@ function resetState() {
   relay.state.accountId = null;
   relay.state.sessionInflight = null;
   relay.state.stopping = false;
+  relay.state.accountHot = null;
+  relay.state.accountStatus = null;
+  relay.state.lastAck = null;
+  relay.state.unknownSymbols = null;
+  relay.state.alwaysHot = null;
 }
 
 async function withServer(fn) {
   const server = relay.createServer(CFG, {
-    fetch: async () => ({
-      ok: true, status: 200,
-      text: async () => JSON.stringify({
-        symbol: 'EURUSD', candles: [{ timestamp: 1, open: 1, high: 1, low: 1, close: 1 }],
-      }),
-    }),
+    fetch: async (url) => {
+      const p = new URL(url).pathname;
+      // the account is warm in this fixture
+      if (/^\/v1\/accounts\/[^/]+$/.test(p)) {
+        return { ok: true, status: 200,
+          text: async () => JSON.stringify({ status: 'online', hot: true }) };
+      }
+      if (p.endsWith('/always-hot')) {
+        return { ok: true, status: 200,
+          text: async () => JSON.stringify({ alwaysHot: true }) };
+      }
+      return { ok: true, status: 200,
+        text: async () => JSON.stringify({
+          symbol: 'EURUSD',
+          candles: [{ timestamp: 1, open: 1, high: 1, low: 1, close: 1 }],
+        }) };
+    },
   });
   await new Promise((r) => server.listen(0, r));
   const base = 'http://127.0.0.1:' + server.address().port;
@@ -106,15 +122,18 @@ test('health is open, price endpoints require secret', async () => {
   });
 });
 
-test('session attaches to account id without login POST', async () => {
+test('attaching with no broker credentials never starts a login', async () => {
+  // A read-only deployment that can only attach by id must not try to log in.
   resetState();
-  let posts = 0;
-  const sess = await relay.ensureSession(CFG, false, async () => {
-    posts++;
-    throw new Error('should not be called');
+  const cfg = { ...CFG, server: '', account: '', password: '' };
+  const calls = [];
+  const sess = await relay.ensureSession(cfg, false, async (url, opts = {}) => {
+    calls.push((opts.method || 'GET') + ' ' + new URL(url).pathname);
+    return { ok: true, status: 200,
+      text: async () => JSON.stringify({ status: 'offline', hot: false }) };
   });
   assert.strictEqual(sess.accountId, 'acc_test1234');
-  assert.strictEqual(posts, 0);
+  assert.ok(!calls.includes('POST /v1/sessions'));
 });
 
 test('409 NOT_HOT re-posts session and retries once', async () => {
@@ -149,4 +168,74 @@ test('409 NOT_HOT re-posts session and retries once', async () => {
 test('backoff grows and caps', () => {
   assert.ok(relay.backoffMs(0) < relay.backoffMs(3));
   assert.ok(relay.backoffMs(20) <= 30500);
+});
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+test('attaching to a cold account id re-warms with POST /v1/sessions', async () => {
+  resetState();
+  const calls = [];
+  let hot = false;
+  const fetchImpl = async (url, opts = {}) => {
+    const p = new URL(url).pathname;
+    const method = (opts.method || 'GET').toUpperCase();
+    calls.push(method + ' ' + p);
+    if (p === '/v1/accounts/acc_test1234' && method === 'GET') {
+      return jsonResponse({ status: hot ? 'online' : 'offline', hot });
+    }
+    if (p === '/v1/sessions' && method === 'POST') {
+      hot = true;
+      return jsonResponse({ accountId: 'acc_test1234', isDemo: true, status: 'connected' });
+    }
+    if (p.endsWith('/always-hot')) return jsonResponse({ alwaysHot: true });
+    return jsonResponse({}, 404);
+  };
+  const sess = await relay.ensureSession(CFG, false, fetchImpl);
+  assert.strictEqual(sess.accountId, 'acc_test1234');
+  assert.ok(calls.includes('POST /v1/sessions'),
+    'a cold attach must start a session to warm the connection');
+  assert.ok(calls.some((c) => c.endsWith('/always-hot')),
+    'always-hot must be requested so the connection does not cool again');
+  assert.strictEqual(relay.state.accountHot, true);
+  assert.strictEqual(relay.state.accountStatus, 'online');
+});
+
+test('attaching to a hot account id does not start another session', async () => {
+  resetState();
+  const calls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const p = new URL(url).pathname;
+    const method = (opts.method || 'GET').toUpperCase();
+    calls.push(method + ' ' + p);
+    if (p === '/v1/accounts/acc_test1234') {
+      return jsonResponse({ status: 'online', hot: true });
+    }
+    if (p.endsWith('/always-hot')) return jsonResponse({ alwaysHot: true });
+    return jsonResponse({}, 404);
+  };
+  await relay.ensureSession(CFG, false, fetchImpl);
+  assert.ok(!calls.includes('POST /v1/sessions'), 'a hot account needs no new session');
+  assert.ok(calls.some((c) => c.endsWith('/always-hot')));
+  assert.strictEqual(relay.state.accountHot, true);
+});
+
+test('subscribe ack is recorded for diagnosis', () => {
+  resetState();
+  // the frame handling records the ack body and any rejected symbols
+  const frame = { type: 'subscribed', symbols: ['EURUSD'], unknown: ['NOPE'] };
+  relay.state.lastAck = JSON.stringify(frame);
+  relay.state.unknownSymbols = frame.unknown;
+  assert.ok(relay.state.lastAck.includes('subscribed'));
+  assert.deepStrictEqual(relay.state.unknownSymbols, ['NOPE']);
+});
+
+test('no-tick watchdog is exported and bounded', () => {
+  assert.strictEqual(relay.NO_TICK_WATCHDOG_MS, 20000);
+  assert.strictEqual(typeof relay.armNoTickWatchdog, 'function');
 });

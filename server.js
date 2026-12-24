@@ -53,6 +53,12 @@ const state = {
   lastFrameAt: 0,
   lastTickAt: 0,
   alwaysHot: null,
+  accountHot: null, // live connection state from GET /v1/accounts/:id
+  accountStatus: null, // "online" / "offline" / "error ..."
+  lastAck: null, // scrubbed subscribe ack body, for diagnosing silence
+  unknownSymbols: null, // symbols the ack flagged, if it says
+  watchdogTimer: null,
+  watchdogFires: 0,
   ticks: new Map(), // brokerSymbol -> {bid,ask,spread,timestamp,seq,receivedAt}
   seqRuns: new Map(), // brokerSymbol -> {epoch, seq, ended:[]}
   candleCache: new Map(), // key -> {at, body}
@@ -133,6 +139,8 @@ async function pollHot(cfg, accountId, fetchImpl = fetch) {
       ).toLowerCase();
       if (d.connected === true || d.hot === true || d.isHot === true ||
           /connected|online|hot|live|ready/.test(s)) {
+        state.accountHot = true;
+        state.accountStatus = s || 'connected';
         return s || 'connected';
       }
       if (i === 0) log('account status:', s || 'unknown-shape');
@@ -171,6 +179,28 @@ async function tryAlwaysHot(cfg, accountId, fetchImpl = fetch) {
   return state.alwaysHot;
 }
 
+async function accountHotState(cfg, accountId, fetchImpl = fetch) {
+  // TickerAll keeps a broker connection hot only for a window after a
+  // session is started, and GET /v1/accounts/:id is the live answer.
+  try {
+    const d = await taFetch(
+      cfg, '/v1/accounts/' + encodeURIComponent(accountId),
+      { noRelogin: true }, false, fetchImpl
+    );
+    const s = String(d.status || d.state || '').toLowerCase();
+    const hot = d.hot === true || d.connected === true || d.isHot === true ||
+      s === 'online' || s === 'connected' || s === 'live';
+    state.accountHot = hot;
+    state.accountStatus = s || (hot ? 'online' : 'unknown');
+    return hot;
+  } catch (e) {
+    state.accountHot = null;
+    state.accountStatus = 'error ' + (e.status || '') + ' ' + (e.code || '');
+    log('account state check failed:', scrub(e.message, cfg));
+    return false;
+  }
+}
+
 async function ensureSession(cfg, force = false, fetchImpl = fetch) {
   if (state.sessionInflight) return state.sessionInflight;
   const promise = (async () => {
@@ -178,10 +208,25 @@ async function ensureSession(cfg, force = false, fetchImpl = fetch) {
       return { accountId: state.accountId, isDemo: state.isDemo };
     }
     if (!force && cfg.accountId) {
+      // Attaching by id does NOT warm the broker connection: TickerAll only
+      // warms it when a session is started. Check the live state and re-warm
+      // when the account has cooled, otherwise the stream stays silent.
       state.accountId = cfg.accountId;
       state.sessionAt = Date.now();
       log('attaching to existing account id (…' + cfg.accountId.slice(-4) + ')');
-      return { accountId: state.accountId, isDemo: null };
+      const hot = await accountHotState(cfg, cfg.accountId, fetchImpl);
+      log('attached account hot:', hot, state.accountStatus || '');
+      if (hot) {
+        await tryAlwaysHot(cfg, cfg.accountId, fetchImpl);
+        return { accountId: state.accountId, isDemo: state.isDemo };
+      }
+      if (!(cfg.server && cfg.account && cfg.password)) {
+        log('account is cold and no broker credentials are set; ' +
+          'the stream will stay silent until it is warmed');
+        return { accountId: state.accountId, isDemo: state.isDemo };
+      }
+      log('account cold; re-warming with POST /v1/sessions');
+      state.accountId = null; // fall through to a real session start
     }
     if (!(cfg.server && cfg.account && cfg.password)) {
       throw new Error(
@@ -284,11 +329,40 @@ function backoffMs(attempt) {
     Math.floor(Math.random() * 500);
 }
 
+const NO_TICK_WATCHDOG_MS = 20000;
+
+function armNoTickWatchdog(cfg, ws, WebSocketImpl) {
+  if (state.watchdogTimer) clearTimeout(state.watchdogTimer);
+  state.watchdogTimer = setTimeout(() => {
+    if (state.stopping || state.ws !== ws) return;
+    if (state.lastTickAt && Date.now() - state.lastTickAt < NO_TICK_WATCHDOG_MS) {
+      return;
+    }
+    state.watchdogFires += 1;
+    log('no ticks', NO_TICK_WATCHDOG_MS / 1000 +
+      's after subscribe; re-warming the session');
+    try { ws.close(); } catch {}
+    reloginAndReconnect(cfg, WebSocketImpl);
+  }, NO_TICK_WATCHDOG_MS);
+  if (state.watchdogTimer.unref) state.watchdogTimer.unref();
+}
+
 function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
   if (state.stopping) return;
   if (typeof WebSocketImpl === 'undefined') {
     log('FATAL: global WebSocket unavailable; use Node >= 22');
     return;
+  }
+  // One stream at a time: a re-warm closes the old socket and reconnects,
+  // and the close handler would otherwise race it with a second socket.
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  if (state.ws) {
+    try { state.ws.close(); } catch {}
+    state.ws = null;
+    state.wsOpen = false;
   }
   ensureSession(cfg).then((sess) => {
     if (state.stopping) return;
@@ -310,6 +384,7 @@ function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
           symbols: cfg.symbols,
         }],
       }));
+      armNoTickWatchdog(cfg, ws, WebSocketImpl);
     });
 
     ws.addEventListener('message', (ev) => {
@@ -341,6 +416,10 @@ function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
       }
       // subscribed / ack / event frames: recorded above, nothing to do.
       if (frame.type === 'subscribed' || frame.type === 'ack') {
+        state.lastAck = scrub(JSON.stringify(frame), cfg);
+        const unk = frame.unknown || frame.unknownSymbols ||
+          frame.rejected || frame.invalid || null;
+        if (unk) state.unknownSymbols = unk;
         log('subscribe acknowledged');
       }
     });
@@ -373,8 +452,11 @@ function connectStream(cfg, WebSocketImpl = globalThis.WebSocket) {
 
 function reloginAndReconnect(cfg, WebSocketImpl = globalThis.WebSocket) {
   if (state.reloginInflight) return state.reloginInflight;
-  state.accountId = cfg.accountId || null; // force fresh session if no fixed id
-  const promise = ensureSession(cfg, !cfg.accountId)
+  // Re-warming means a real POST /v1/sessions: attaching by id alone cannot
+  // bring a cooled connection back, so force it whenever we hold credentials.
+  const canRelogin = !!(cfg.server && cfg.account && cfg.password);
+  if (canRelogin) state.accountId = null;
+  const promise = ensureSession(cfg, canRelogin)
     .catch((e) => log('relogin failed:', scrub(e.message, cfg)))
     .finally(() => {
       state.reloginInflight = null;
@@ -457,9 +539,14 @@ function createServer(cfg, deps = {}) {
           lastFrameType: state.lastFrameType,
           lastFrameCode: state.lastFrameCode,
           accountAttached: !!state.accountId,
+          accountHot: state.accountHot,
+          accountStatus: state.accountStatus,
           sessionAgeSec: state.sessionAt
             ? Math.round((Date.now() - state.sessionAt) / 1000) : null,
           alwaysHot: state.alwaysHot,
+          lastAck: state.lastAck,
+          unknownSymbols: state.unknownSymbols,
+          noTickWatchdogFires: state.watchdogFires,
           configured: {
             key: !!cfg.key,
             accountId: !!cfg.accountId,
@@ -544,5 +631,6 @@ if (require.main === module) main();
 
 module.exports = {
   config, state, acceptTick, quoteView, secretOk, backoffMs,
-  ensureSession, taFetch, createServer, connectStream, DEFAULT_SYMBOLS,
+  ensureSession, accountHotState, taFetch, createServer, connectStream,
+  armNoTickWatchdog, DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS,
 };
