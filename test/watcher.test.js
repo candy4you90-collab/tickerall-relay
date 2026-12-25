@@ -257,3 +257,156 @@ test('formatAlert carries levels, score, disclaimer', () => {
   assert.match(text, /UNVERIFIED/);
   assert.match(text, /Not financial advice\. No order placed\./);
 });
+
+/* ---------------- POST /test-alert ---------------- */
+const RELAY_SECRET = 'test-relay-secret';
+
+function testAlertSetup({ telegramFetch, envExtra = {}, now = NOW } = {}) {
+  const cfg = relay.config({
+    RELAY_SECRET,
+    TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: CHAT,
+    DATA_DIR: tmpDir(), WATCH_SYMBOLS: 'EURUSD,GBPUSD',
+    WATCH_TFS: '1H,4H',
+    ...envExtra,
+  });
+  const sent = [];
+  const watcher = createWatcher(cfg.watcher, {
+    engine: mockEngine(signalResult()),
+    getBars: () => bars(3600000),
+    getTick: () => freshTick(),
+    fetchImpl: telegramFetch || (async (url, opts) => {
+      sent.push({ url, body: JSON.parse(opts.body) });
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: true, result: { message_id: 4242 } }),
+      };
+    }),
+    log: () => {}, logError: () => {},
+  });
+  const server = relay.createServer(cfg, { watcher, now: () => now });
+  return { cfg, watcher, server, sent };
+}
+async function postTestAlert(server, secret) {
+  const headers = secret ? { 'x-relay-secret': secret } : {};
+  const res = await fetch(
+    'http://127.0.0.1:' + server.address().port + '/test-alert',
+    { method: 'POST', headers });
+  return { status: res.status, body: await res.json() };
+}
+
+test('/test-alert requires the relay secret, sends nothing without it',
+  async () => {
+    const { server, sent } = testAlertSetup();
+    await new Promise((r) => server.listen(0, r));
+    try {
+      assert.strictEqual((await postTestAlert(server, null)).status, 401);
+      assert.strictEqual((await postTestAlert(server, 'wrong')).status, 401);
+      const get = await fetch(
+        'http://127.0.0.1:' + server.address().port + '/test-alert',
+        { headers: { 'x-relay-secret': RELAY_SECRET } });
+      assert.strictEqual(get.status, 405);
+      assert.strictEqual(sent.length, 0);
+    } finally { server.close(); }
+  });
+
+test('/test-alert sends via the watcher sender, labeled TEST, not a signal',
+  async () => {
+    const { server, sent, watcher } = testAlertSetup();
+    await new Promise((r) => server.listen(0, r));
+    try {
+      const { status, body } = await postTestAlert(server, RELAY_SECRET);
+      assert.strictEqual(status, 200);
+      assert.strictEqual(body.ok, true);
+      assert.strictEqual(body.telegramMessageId, 4242);
+      // Same code path as a real alert: same URL shape, same chat id.
+      assert.strictEqual(sent.length, 1);
+      assert.strictEqual(sent[0].url,
+        'https://api.telegram.org/bot' + TOKEN + '/sendMessage');
+      assert.strictEqual(sent[0].body.chat_id, CHAT);
+      const text = sent[0].body.text;
+      assert.match(text, /TEST alert/);
+      assert.match(text, /Not a signal/);
+      assert.match(text, /2026-01-05 14:00:00 UTC/);
+      assert.match(text, /2 symbols \(EURUSD, GBPUSD\) · 1H, 4H · every 300s/);
+      assert.match(text, /Thresholds: main 70 \/ scalping 65 · engine [0-9a-f]{12}/);
+      assert.match(text, /Not financial advice\. No order placed\./);
+      assert.ok(!text.includes(TOKEN) && !text.includes(CHAT));
+      // A test is not an alert: counters and dedupe stay untouched.
+      assert.strictEqual(watcher.health().alertsSent, 0);
+      assert.strictEqual(watcher.health().lastAlertAt, null);
+    } finally { server.close(); }
+  });
+
+test('/test-alert is 503 with reason when the watcher is disabled',
+  async () => {
+    const { server, sent } = testAlertSetup({
+      envExtra: { TELEGRAM_BOT_TOKEN: '', TELEGRAM_CHAT_ID: '' },
+    });
+    await new Promise((r) => server.listen(0, r));
+    try {
+      const { status, body } = await postTestAlert(server, RELAY_SECRET);
+      assert.strictEqual(status, 503);
+      assert.strictEqual(body.ok, false);
+      assert.match(body.reason, /TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID/);
+      assert.strictEqual(sent.length, 0);
+    } finally { server.close(); }
+  });
+
+test('/test-alert failure is scrubbed: wrong chat/bot found, no leak',
+  async () => {
+    const { server } = testAlertSetup({
+      telegramFetch: async () => ({
+        ok: false, status: 400,
+        json: async () => ({
+          ok: false,
+          description: 'Bad Request: chat not found bot' + TOKEN +
+            ' chat ' + CHAT,
+        }),
+      }),
+    });
+    await new Promise((r) => server.listen(0, r));
+    try {
+      const { status, body } = await postTestAlert(server, RELAY_SECRET);
+      assert.strictEqual(status, 502);
+      assert.strictEqual(body.ok, false);
+      assert.match(body.error, /chat not found/);
+      assert.match(body.error, /\[redacted\]/);
+      const raw = JSON.stringify(body);
+      assert.ok(!raw.includes(TOKEN), 'token leaked in response');
+      assert.ok(!raw.includes(CHAT), 'chat id leaked in response');
+    } finally { server.close(); }
+  });
+
+test('/test-alert rate limited to one per minute', async () => {
+    let now = NOW;
+    const { server, sent } = testAlertSetup();
+    // Rebuild with a movable clock.
+    server.close();
+    const cfg = relay.config({
+      RELAY_SECRET, TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_CHAT_ID: CHAT,
+      DATA_DIR: tmpDir(), WATCH_SYMBOLS: 'EURUSD', WATCH_TFS: '1H',
+    });
+    const watcher = createWatcher(cfg.watcher, {
+      engine: mockEngine(signalResult()),
+      getBars: () => bars(3600000), getTick: () => freshTick(),
+      fetchImpl: async (url, opts) => {
+        sent.push({ url, body: JSON.parse(opts.body) });
+        return { ok: true, status: 200,
+          json: async () => ({ ok: true, result: { message_id: 1 } }) };
+      },
+      log: () => {}, logError: () => {},
+    });
+    const s2 = relay.createServer(cfg, { watcher, now: () => now });
+    await new Promise((r) => s2.listen(0, r));
+    try {
+      assert.strictEqual((await postTestAlert(s2, RELAY_SECRET)).status, 200);
+      now += 30000;
+      const limited = await postTestAlert(s2, RELAY_SECRET);
+      assert.strictEqual(limited.status, 429);
+      assert.strictEqual(limited.body.retryAfterSec, 30);
+      assert.strictEqual(sent.length, 1);
+      now += 30000; // one minute after the first: allowed again
+      assert.strictEqual((await postTestAlert(s2, RELAY_SECRET)).status, 200);
+      assert.strictEqual(sent.length, 2);
+    } finally { s2.close(); }
+  });

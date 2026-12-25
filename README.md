@@ -21,6 +21,7 @@ TickerAll **read-only** API key (`cf_api_…`).
 | `GET /quotes?symbols=EURUSD,XAUUSD` | Yes | Batch quotes plus `missing` list (defaults to all subscribed symbols) |
 | `GET /candles?symbol=EURUSD&timeframe=H1&hours=168` | Yes | Proxies TickerAll account candles (`M1 M5 M15 M30 H1 H4 D1 W1 MN1`), 30s cache |
 | `GET /history?symbol=EURUSD&timeframe=M1&limit=1000` | Yes | Persisted bars built by the relay from its own tick stream (`M1 M5 M15 M30 H1 H4 D1`), plus `coverage {from,to,count,returned}` and the forming bar |
+| `POST /test-alert` | Yes | Sends one clearly-labeled TEST Telegram message through the watcher's own sender (same code path as a real alert) to prove token/chat-id/bot-started end to end, market open or not. `200 {ok, telegramMessageId}`, `503` with reason when the watcher is disabled, `502` scrubbed Telegram error, rate-limited to 1/minute (`429`) |
 
 Secret-protected routes require the header:
 
@@ -192,6 +193,19 @@ reports symbols/timeframes, thresholds, `lastRunAt`, `alertsSent`,
 and chat id are scrubbed from logs, errors, and `/health` like every
 other secret. To include scalping alerts, set `WATCH_TFS=5m,1H,4H`
 (3m is aggregated from persisted M1).
+
+Prove the Telegram path before the market opens — a wrong chat id or a
+bot that was never started should fail today, not at the first setup:
+
+```bash
+curl -X POST -H "x-relay-secret: $RELAY_SECRET" \
+  "https://<your-northflank-domain>/test-alert"
+# -> {"ok":true,"telegramMessageId":123,"timestamp":...}
+```
+
+The TEST message carries the live watcher config (symbols, timeframes,
+thresholds, engine hash) and says "Not a signal". It does not count as
+an alert and does not touch dedupe state.
 
 ### Engine sync (important)
 

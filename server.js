@@ -915,8 +915,12 @@ async function handleCandles(cfg, url, res, fetchImpl = fetch) {
   return sendJson(res, 200, body);
 }
 
+const TEST_ALERT_MIN_INTERVAL_MS = 60000; // 1/min: proof, not a spam cannon
+
 function createServer(cfg, deps = {}) {
   const fetchImpl = deps.fetch || fetch;
+  const nowImpl = deps.now || Date.now;
+  let lastTestAlertAt = 0;
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -962,6 +966,51 @@ function createServer(cfg, deps = {}) {
         return sendJson(res, 401, {
           error: 'unauthorized: send header x-relay-secret',
         });
+      }
+      if (url.pathname === '/test-alert') {
+        // Secret already enforced above, same as /quote. Sends through
+        // the watcher's own sender so the whole Telegram path (token,
+        // chat id, bot started) is proven, market open or not.
+        if (req.method !== 'POST') {
+          return sendJson(res, 405, { ok: false, error: 'POST required' });
+        }
+        const watcher = deps.watcher || state.watcher;
+        if (!cfg.watcher || !cfg.watcher.enabled) {
+          return sendJson(res, 503, {
+            ok: false,
+            error: 'watcher disabled: ' +
+              ((cfg.watcher && cfg.watcher.reason) || 'not configured'),
+            reason: (cfg.watcher && cfg.watcher.reason) || 'not configured',
+          });
+        }
+        if (!watcher || typeof watcher.sendTestAlert !== 'function') {
+          return sendJson(res, 503, {
+            ok: false, error: 'watcher not started',
+            reason: 'watcher not started',
+          });
+        }
+        const now = nowImpl();
+        const waitMs = TEST_ALERT_MIN_INTERVAL_MS - (now - lastTestAlertAt);
+        if (lastTestAlertAt && waitMs > 0) {
+          return sendJson(res, 429, {
+            ok: false,
+            error: 'rate limited: one test alert per minute',
+            retryAfterSec: Math.ceil(waitMs / 1000),
+          });
+        }
+        lastTestAlertAt = now; // attempts count too: failures can't spam
+        try {
+          const r = await watcher.sendTestAlert(now);
+          return sendJson(res, 200, {
+            ok: true,
+            telegramMessageId: r.telegramMessageId,
+            timestamp: now,
+          });
+        } catch (e) {
+          return sendJson(res, 502, {
+            ok: false, error: scrub(e.message || e, cfg),
+          });
+        }
       }
       if (url.pathname === '/quote') {
         const symbol = String(url.searchParams.get('symbol') || '').toUpperCase();
@@ -1049,14 +1098,10 @@ function main() {
     log('WARNING: RELAY_SECRET not set; price endpoints fail closed (401)');
   }
   initHistory(cfg);
-  const server = createServer(cfg);
-  server.listen(cfg.port, () => {
-    log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
-  });
-  connectStream(cfg);
   // Always-on Telegram setup watcher: reads persisted closed bars,
   // runs the bundled engine, alerts only on fresh confirmed setups.
   // Disabled cleanly (health says why) without Telegram env vars.
+  // Created before listen so /test-alert never races a missing watcher.
   state.watcher = createWatcher(cfg.watcher, {
     getBars: (symbol, historyTf) => historyTf === 'M3'
       ? aggregateBars(readHistoryBars(symbol, 'M1'), 'M3')
@@ -1064,6 +1109,11 @@ function main() {
     getTick: (symbol) => state.ticks.get(symbol) || null,
     log, logError,
   });
+  const server = createServer(cfg);
+  server.listen(cfg.port, () => {
+    log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
+  });
+  connectStream(cfg);
   state.watcher.start();
   // Fill pre-boot gaps from upstream M1 candles in the background.
   seedHistory(cfg).catch((e) => log('history seed error:', scrub(e.message, cfg)));
@@ -1092,4 +1142,5 @@ module.exports = {
   parseUpstreamCandles, HISTORY_TIMEFRAMES, HISTORY_TF_MS, scrub,
   createWatcher, watcherConfig,
   DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS, MAX_WATCHDOG_MS,
+  TEST_ALERT_MIN_INTERVAL_MS,
 };

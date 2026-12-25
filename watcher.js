@@ -172,6 +172,27 @@ function formatAlert({ symbol, tf, result, now }) {
   return lines.join('\n');
 }
 
+// End-to-end Telegram path proof, usable while the market is closed:
+// clearly labeled TEST, carries the live watcher config summary, and is
+// sent through sendTelegram — the exact sender real alerts use — so a
+// wrong chat id or a bot that was never started fails here, not at the
+// next market open. Never counts as an alert and never touches dedupe.
+function formatTestAlert(cfg, now) {
+  return [
+    'Elliott Wave AI — TEST alert',
+    'This is a test of the Telegram alert path. Not a signal — ' +
+      'no setup, no trade.',
+    new Date(now).toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+    'Watcher: ' + cfg.symbols.length + ' symbols (' +
+      cfg.symbols.join(', ') + ') · ' + cfg.timeframes.join(', ') +
+      ' · every ' + cfg.intervalSec + 's',
+    'Thresholds: main ' + cfg.minScoreMain +
+      ' / scalping ' + cfg.minScoreScalping +
+      ' · engine ' + (ENGINE_HASH || 'unknown'),
+    'Not financial advice. No order placed.',
+  ].join('\n');
+}
+
 async function sendTelegram(cfg, text, fetchImpl = fetch) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 10000);
@@ -425,6 +446,21 @@ function createWatcher(cfg, deps = {}) {
     return summary;
   }
 
+  // Same sender, same config, same scrubbing as a real alert; only the
+  // text differs. Throws a scrubbed Error on Telegram failure.
+  async function sendTestAlert(now = Date.now()) {
+    if (!cfg.enabled) {
+      throw new Error('watcher disabled: ' + cfg.reason);
+    }
+    const text = formatTestAlert(cfg, now);
+    const body = await sendTelegram(cfg, text, fetchImpl);
+    const messageId = body && body.result &&
+      isFinite(body.result.message_id) ? body.result.message_id : null;
+    log('watcher TEST alert sent (message ' +
+      (messageId == null ? 'id unknown' : messageId) + ')');
+    return { ok: true, telegramMessageId: messageId, text };
+  }
+
   let timer = null;
   function start() {
     if (!cfg.enabled) {
@@ -475,11 +511,14 @@ function createWatcher(cfg, deps = {}) {
     };
   }
 
-  return { runOnce, checkOne, start, stop, health, state, config: cfg };
+  return {
+    runOnce, checkOne, sendTestAlert, start, stop, health, state,
+    config: cfg,
+  };
 }
 
 module.exports = {
   ENGINE_HASH,
-  createWatcher, watcherConfig, formatAlert, sendTelegram,
+  createWatcher, watcherConfig, formatAlert, formatTestAlert, sendTelegram,
   scrubWatcher, parseTf, DEFAULT_WATCH_SYMBOLS, WATCH_TIMEFRAMES,
 };
