@@ -19,6 +19,12 @@
  * absent: no loop, /health reports watcher:{enabled:false,reason}.
  * The token and chat id are never logged and are scrubbed from errors.
  * No orders are placed; alerts are information only.
+ *
+ * On boot with Telegram configured, one startup message is sent through
+ * the same sender as real alerts (WATCH_STARTUP_MESSAGE=0 disables):
+ * if it never arrives, the token/chat-id/bot-started chain is broken
+ * and that is known within a minute, without handling the relay secret
+ * that POST /test-alert requires for deliberate tests.
  */
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -125,6 +131,11 @@ function watcherConfig(env = process.env, subscribedSymbols = []) {
     cooldownMin: num(env, 'WATCH_COOLDOWN_MIN', 240, 0, 10080),
     maxTickAgeSec: num(env, 'WATCH_MAX_TICK_AGE_SEC', 180, 10, 3600),
     bars: Math.round(num(env, 'WATCH_BARS', 500, 150, 5000)),
+    // One startup message per boot proves the Telegram path without
+    // the relay secret; WATCH_STARTUP_MESSAGE=0 (or off/false/no)
+    // opts out. Any other value, or unset, leaves it on.
+    startupMessage: !/^(0|false|off|no)$/i.test(
+      String(env.WATCH_STARTUP_MESSAGE || '').trim()),
     dataDir: env.DATA_DIR || './data',
   };
 }
@@ -193,6 +204,35 @@ function formatTestAlert(cfg, now) {
   ].join('\n');
 }
 
+// Boot proof through the same sendTelegram as real alerts: config
+// summary so a stale deploy is visible in the message itself, history
+// depth/persistence when the server provides it, and the freshness
+// line so a closed-market boot never reads as a signal promise.
+function formatStartupMessage(cfg, now, history) {
+  const lines = [
+    'Elliott Wave AI — watcher started',
+    'Relay restarted; Telegram alert path is live. Not a signal — ' +
+      'no setup, no trade.',
+    new Date(now).toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+    'Watcher: ' + cfg.symbols.length + ' symbols (' +
+      cfg.symbols.join(', ') + ') · ' + cfg.timeframes.join(', ') +
+      ' · every ' + cfg.intervalSec + 's',
+    'Thresholds: main ' + cfg.minScoreMain +
+      ' / scalping ' + cfg.minScoreScalping +
+      ' · engine ' + (ENGINE_HASH || 'unknown'),
+  ];
+  if (history && isFinite(history.totalBars)) {
+    lines.push('History: ' +
+      Number(history.totalBars).toLocaleString('en-US') + ' bars · ' +
+      (history.persistent
+        ? 'persistent volume'
+        : 'IN-MEMORY ONLY (not persistent — check DATA_DIR volume)'));
+  }
+  lines.push('No signals until the market opens / data is fresh.');
+  lines.push('Not financial advice. No order placed.');
+  return lines.join('\n');
+}
+
 async function sendTelegram(cfg, text, fetchImpl = fetch) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 10000);
@@ -226,6 +266,7 @@ async function sendTelegram(cfg, text, fetchImpl = fetch) {
  *   engine,                       // bundled Elliott engine (analyze, ...)
  *   getBars(symbol, historyTf),   // closed persisted bars, oldest first
  *   getTick(symbol),              // latest tick or null
+ *   getHistoryInfo?,              // () -> {totalBars, persistent} | null
  *   fetchImpl?, now?, log?, logError?
  * }
  */
@@ -233,6 +274,7 @@ function createWatcher(cfg, deps = {}) {
   const engine = deps.engine || require('./engine.js');
   const getBars = deps.getBars || (() => []);
   const getTick = deps.getTick || (() => null);
+  const getHistoryInfo = deps.getHistoryInfo || (() => null);
   const fetchImpl = deps.fetchImpl || fetch;
   const log = deps.log || (() => {});
   const logError = deps.logError || log;
@@ -252,7 +294,13 @@ function createWatcher(cfg, deps = {}) {
     lastError: null,
     persistent: false,
     running: false,
+    // 'pending' until the once-per-boot attempt resolves, then
+    // 'sent' / 'failed'; 'disabled' when opted out or watcher off.
+    startupMessage: cfg.enabled && cfg.startupMessage
+      ? 'pending' : 'disabled',
+    startupMessageAt: null,
   };
+  let startupAttempted = false;
   // Dedupe/cooldown, persisted in DATA_DIR so a redeploy cannot
   // re-alert the same setup. key -> {at, barT, direction, score}
   let sent = {};
@@ -461,16 +509,57 @@ function createWatcher(cfg, deps = {}) {
     return { ok: true, telegramMessageId: messageId, text };
   }
 
+  // Exactly one attempt per boot, through the same sendTelegram as
+  // real alerts. Never throws, never blocks start(), no retry: a
+  // failure is logged scrubbed and lands in health lastError, and the
+  // missing message on the phone is itself the signal to investigate.
+  // Does not count as an alert and does not touch dedupe state.
+  async function sendStartupMessage(now = Date.now()) {
+    if (!cfg.enabled) return { sent: false, reason: cfg.reason };
+    if (!cfg.startupMessage) {
+      return { sent: false, reason: 'WATCH_STARTUP_MESSAGE is off' };
+    }
+    if (startupAttempted) {
+      return { sent: false, reason: 'already attempted this boot' };
+    }
+    startupAttempted = true; // set before await: no concurrent double-send
+    let history = null;
+    try { history = getHistoryInfo(); } catch { history = null; }
+    try {
+      const text = formatStartupMessage(cfg, now, history);
+      const body = await sendTelegram(cfg, text, fetchImpl);
+      const messageId = body && body.result &&
+        isFinite(body.result.message_id) ? body.result.message_id : null;
+      state.startupMessage = 'sent';
+      state.startupMessageAt = new Date(now).toISOString();
+      log('watcher startup message sent (message ' +
+        (messageId == null ? 'id unknown' : messageId) + ')');
+      return { sent: true, telegramMessageId: messageId, text };
+    } catch (e) {
+      state.startupMessage = 'failed';
+      state.lastError = scrubWatcher(e.message || e, cfg);
+      logError('watcher startup message failed:', state.lastError);
+      return { sent: false, reason: state.lastError };
+    }
+  }
+
   let timer = null;
+  let started = false;
   function start() {
     if (!cfg.enabled) {
       log('watcher disabled:', cfg.reason);
       return null;
     }
+    if (started) return timer; // idempotent: one loop, one startup msg
+    started = true;
     log('watcher enabled:', cfg.symbols.length, 'symbols x',
       cfg.timeframes.join(','), 'every', cfg.intervalSec + 's',
       'thresholds main', cfg.minScoreMain,
       '/ scalping', cfg.minScoreScalping);
+    // Fire-and-forget boot proof; sendStartupMessage never throws and
+    // a Telegram outage must not delay or crash the relay.
+    sendStartupMessage().catch((e) => logError(
+      'watcher startup message failed:', scrubWatcher(e.message || e, cfg)));
     // First run shortly after boot (history seed may still be filling;
     // freshness + history gates keep it honest), then on interval.
     const first = setTimeout(() => {
@@ -488,6 +577,7 @@ function createWatcher(cfg, deps = {}) {
   function stop() {
     if (timer) clearInterval(timer);
     timer = null;
+    started = false; // startupAttempted stays: once per boot, period
   }
   function health() {
     if (!cfg.enabled) return { enabled: false, reason: cfg.reason, engineHash: ENGINE_HASH };
@@ -506,19 +596,23 @@ function createWatcher(cfg, deps = {}) {
       checked: state.checked,
       alertsSent: state.alertsSent,
       lastAlertAt: state.lastAlertAt,
+      startupMessage: state.startupMessage,
+      startupMessageAt: state.startupMessageAt,
       lastError: state.lastError,
       dedupePersistent: state.persistent,
     };
   }
 
   return {
-    runOnce, checkOne, sendTestAlert, start, stop, health, state,
+    runOnce, checkOne, sendTestAlert, sendStartupMessage,
+    start, stop, health, state,
     config: cfg,
   };
 }
 
 module.exports = {
   ENGINE_HASH,
-  createWatcher, watcherConfig, formatAlert, formatTestAlert, sendTelegram,
+  createWatcher, watcherConfig, formatAlert, formatTestAlert,
+  formatStartupMessage, sendTelegram,
   scrubWatcher, parseTf, DEFAULT_WATCH_SYMBOLS, WATCH_TIMEFRAMES,
 };

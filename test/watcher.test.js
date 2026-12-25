@@ -410,3 +410,116 @@ test('/test-alert rate limited to one per minute', async () => {
       assert.strictEqual(sent.length, 2);
     } finally { s2.close(); }
   });
+
+/* ---------------- startup message ---------------- */
+const flush = () => new Promise((r) => setImmediate(r));
+
+function startupWatcher({ cfgEnv, sent, logs, errors, fetchImpl }) {
+  const cfg = watcherConfig(cfgEnv || env(), ['EURUSD']);
+  return createWatcher(cfg, {
+    engine: mockEngine(signalResult()),
+    getBars: () => bars(3600000),
+    getTick: () => freshTick(),
+    getHistoryInfo: () => ({ totalBars: 97840, persistent: true }),
+    fetchImpl: fetchImpl || (async (url, opts) => {
+      sent.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, status: 200,
+        json: async () => ({ ok: true, result: { message_id: 777 } }) };
+    }),
+    log: (...a) => logs && logs.push(a.join(' ')),
+    logError: (...a) => errors && errors.push(a.join(' ')),
+  });
+}
+
+test('startup message sent once on start via the watcher sender', async () => {
+  const sent = [];
+  const w = startupWatcher({
+    cfgEnv: env({ WATCH_SYMBOLS: 'EURUSD,GBPUSD', WATCH_TFS: '1H,4H' }),
+    sent,
+  });
+  assert.strictEqual(w.health().startupMessage, 'pending');
+  w.start();
+  w.start(); // idempotent: no second loop, no second message
+  await flush(); await flush();
+  try {
+    assert.strictEqual(sent.length, 1);
+    // Same code path as a real alert: same URL shape, same chat id.
+    assert.strictEqual(sent[0].url,
+      'https://api.telegram.org/bot' + TOKEN + '/sendMessage');
+    assert.strictEqual(sent[0].body.chat_id, CHAT);
+    const text = sent[0].body.text;
+    assert.match(text, /watcher started/);
+    assert.match(text, /Not a signal/);
+    assert.match(text, /2 symbols \(EURUSD, GBPUSD\) · 1H, 4H · every 300s/);
+    assert.match(text, /Thresholds: main 70 \/ scalping 65 · engine [0-9a-f]{12}/);
+    assert.match(text, /History: 97,840 bars · persistent volume/);
+    assert.match(text, /No signals until the market opens \/ data is fresh\./);
+    assert.match(text, /Not financial advice\. No order placed\./);
+    assert.ok(!text.includes(TOKEN) && !text.includes(CHAT));
+    assert.strictEqual(w.health().startupMessage, 'sent');
+    assert.ok(w.health().startupMessageAt);
+    // Not an alert: counters/dedupe untouched, direct re-send refused.
+    assert.strictEqual(w.health().alertsSent, 0);
+    assert.strictEqual((await w.sendStartupMessage()).sent, false);
+    assert.strictEqual(sent.length, 1);
+  } finally { w.stop(); }
+});
+
+test('startup message not sent when disabled or opted out', async () => {
+  const sent = [];
+  const off = startupWatcher({
+    cfgEnv: env({ WATCH_STARTUP_MESSAGE: '0' }), sent });
+  assert.strictEqual(off.config.startupMessage, false);
+  assert.strictEqual(off.health().startupMessage, 'disabled');
+  off.start();
+  await flush(); await flush();
+  off.stop();
+  assert.strictEqual(sent.length, 0);
+
+  const noTelegram = startupWatcher({
+    cfgEnv: { DATA_DIR: tmpDir() }, sent });
+  assert.strictEqual(noTelegram.health().enabled, false);
+  assert.strictEqual(noTelegram.start(), null);
+  await flush();
+  assert.strictEqual(sent.length, 0);
+  // Opt-out spellings all disable; unset/other values stay on.
+  for (const v of ['0', 'off', 'false', 'no', ' OFF ']) {
+    assert.strictEqual(
+      watcherConfig(env({ WATCH_STARTUP_MESSAGE: v }), []).startupMessage,
+      false, v);
+  }
+  assert.strictEqual(watcherConfig(env(), []).startupMessage, true);
+  assert.strictEqual(
+    watcherConfig(env({ WATCH_STARTUP_MESSAGE: '1' }), []).startupMessage,
+    true);
+});
+
+test('startup message failure scrubbed, in health, never fatal', async () => {
+  const errors = [];
+  let calls = 0;
+  const w = startupWatcher({
+    sent: [], errors,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: false, status: 400, json: async () => ({
+        ok: false,
+        description: 'Bad Request: chat not found bot' + TOKEN +
+          ' chat ' + CHAT,
+      }) };
+    },
+  });
+  w.start(); // must not throw or block despite Telegram failure
+  await flush(); await flush();
+  try {
+    assert.strictEqual(calls, 1); // single attempt, no retry spam
+    assert.strictEqual(w.health().startupMessage, 'failed');
+    assert.match(w.health().lastError, /chat not found/);
+    assert.match(w.health().lastError, /\[redacted\]/);
+    const raw = JSON.stringify(w.health()) + errors.join('\n');
+    assert.ok(!raw.includes(TOKEN), 'token leaked');
+    assert.ok(!raw.includes(CHAT), 'chat id leaked');
+    assert.ok(errors.some((e) => /startup message failed/.test(e)));
+    // Watcher still fully usable afterwards.
+    assert.strictEqual(w.health().enabled, true);
+  } finally { w.stop(); }
+});

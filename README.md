@@ -64,6 +64,7 @@ Never commit real values.
 | `WATCH_COOLDOWN_MIN` | No | Minutes before the same symbol/timeframe/direction can alert again. Default `240`. The same closed bar never alerts twice |
 | `WATCH_MAX_TICK_AGE_SEC` | No | Hard stale block: no alert if the last tick is older. Default `180` |
 | `WATCH_BARS` | No | Closed bars fed to the engine per check. Default `500` |
+| `WATCH_STARTUP_MESSAGE` | No | One Telegram startup message per boot when the watcher is configured (symbols, timeframes, thresholds, interval, engine hash, history bars/persistence). Set `0` to disable |
 
 \* Broker credentials are required to create/re-warm a session when the
 account cools (`409 BROKER_ACCOUNT_NOT_HOT`), even if
@@ -194,8 +195,22 @@ and chat id are scrubbed from logs, errors, and `/health` like every
 other secret. To include scalping alerts, set `WATCH_TFS=5m,1H,4H`
 (3m is aggregated from persisted M1).
 
-Prove the Telegram path before the market opens — a wrong chat id or a
-bot that was never started should fail today, not at the first setup:
+Every boot with Telegram configured, the watcher sends **one startup
+message** through the same sender as real alerts — symbols,
+timeframes, thresholds, interval, engine hash, history bars and
+persistence, and "No signals until the market opens / data is fresh."
+That proves BotFather → token → chat id → phone on every restart
+without anyone handling the relay secret: if the chat id is wrong or
+the bot was never started, the message simply never arrives and you
+know within a minute. A failed attempt is logged scrubbed, shows as
+`watcher.startupMessage: "failed"` with `lastError` in `/health`
+(`"sent"`/`"pending"`/`"disabled"` otherwise), is never retried, and
+never blocks or crashes the relay. It does not count as an alert and
+does not touch dedupe. `WATCH_STARTUP_MESSAGE=0` disables it.
+
+For a deliberate test later, prove the Telegram path on demand — a
+wrong chat id or a bot that was never started should fail today, not
+at the first setup:
 
 ```bash
 curl -X POST -H "x-relay-secret: $RELAY_SECRET" \

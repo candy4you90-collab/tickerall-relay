@@ -1107,6 +1107,12 @@ function main() {
       ? aggregateBars(readHistoryBars(symbol, 'M1'), 'M3')
       : readHistoryBars(symbol, historyTf),
     getTick: (symbol) => state.ticks.get(symbol) || null,
+    // Startup message reports history depth/persistence at boot.
+    getHistoryInfo: () => {
+      const h = historyHealth();
+      return h.enabled
+        ? { totalBars: h.totalBars, persistent: h.persistent } : null;
+    },
     log, logError,
   });
   const server = createServer(cfg);
