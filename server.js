@@ -20,9 +20,15 @@ const { createWatcher, watcherConfig, ENGINE_HASH } = require('./watcher.js');
 
 const TICKERALL_BASE = 'https://api.tickerall.com';
 const TICKERALL_WS = 'wss://api.tickerall.com/v1/stream';
+// Crypto: BTCUSD/ETHUSD verified accepted by broker (ack rejected:[]).
+// Remaining BASEUSD names are UNVERIFIED until GET /symbols (secret) or a
+// subscribe ack confirms them; unknownSymbols in /health flags rejects.
+// POL only — MATIC is the old name for the same asset, never both.
+const CRYPTO_SYMBOLS = 'BTCUSD,ETHUSD,SOLUSD,XRPUSD,ADAUSD,DOGEUSD,BNBUSD,' +
+  'LINKUSD,AVAXUSD,DOTUSD,POLUSD,LTCUSD,UNIUSD,ARBUSD,SUIUSD,INJUSD,NEARUSD';
 const DEFAULT_SYMBOLS =
   'EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF,NZDUSD,EURGBP,EURJPY,' +
-  'GBPJPY,XAUUSD,XAGUSD,NAS100,SPX500,US30,USOIL,UKOIL,BTCUSD,ETHUSD';
+  'GBPJPY,XAUUSD,XAGUSD,NAS100,SPX500,US30,USOIL,UKOIL,' + CRYPTO_SYMBOLS;
 
 function config(env = process.env) {
   const cfg = {
@@ -966,6 +972,19 @@ function createServer(cfg, deps = {}) {
         return sendJson(res, 401, {
           error: 'unauthorized: send header x-relay-secret',
         });
+      }
+      if (url.pathname === '/symbols') {
+        // Broker-native symbol list (secret): verify exact crypto naming
+        // before trusting BASEUSD guesses. Returns names only.
+        const sess = await ensureSession(cfg, false, fetchImpl);
+        const d = await taFetch(cfg, '/v1/accounts/' +
+          encodeURIComponent(sess.accountId) + '/symbols', {}, false, fetchImpl);
+        const raw = Array.isArray(d) ? d : (d.symbols || d.data || d.items || d.results || []);
+        const names = raw.map((e) => typeof e === 'string' ? e : (e.symbol || e.name || e.ticker)).filter(Boolean);
+        const filter = String(url.searchParams.get('filter') || '').toUpperCase();
+        return sendJson(res, 200, { count: names.length,
+          symbols: filter ? names.filter((n) => n.toUpperCase().includes(filter)) : names,
+          subscribed: cfg.symbols, unknownSymbols: state.unknownSymbols });
       }
       if (url.pathname === '/test-alert') {
         // Secret already enforced above, same as /quote. Sends through
