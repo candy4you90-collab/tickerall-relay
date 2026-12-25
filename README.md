@@ -20,6 +20,7 @@ TickerAll **read-only** API key (`cf_api_…`).
 | `GET /quote?symbol=EURUSD` | Yes | Latest tick: `bid`, `ask`, `spread`, `last`, `timestamp`, `ageSec`, `seq`, `provider`, `status` (`REAL-TIME` ≤30s old, else `STALE`) |
 | `GET /quotes?symbols=EURUSD,XAUUSD` | Yes | Batch quotes plus `missing` list (defaults to all subscribed symbols) |
 | `GET /candles?symbol=EURUSD&timeframe=H1&hours=168` | Yes | Proxies TickerAll account candles (`M1 M5 M15 M30 H1 H4 D1 W1 MN1`), 30s cache |
+| `GET /history?symbol=EURUSD&timeframe=M1&limit=1000` | Yes | Persisted bars built by the relay from its own tick stream (`M1 M5 M15 M30 H1 H4 D1`), plus `coverage {from,to,count,returned}` and the forming bar |
 
 Secret-protected routes require the header:
 
@@ -46,6 +47,9 @@ Never commit real values.
 | `SYMBOLS` | No | Comma-separated **broker-native** symbol names. Default: `EURUSD,GBPUSD,USDJPY,AUDUSD,USDCAD,USDCHF,NZDUSD,EURGBP,EURJPY,GBPJPY,XAUUSD,XAGUSD,NAS100,SPX500,US30,USOIL,UKOIL,BTCUSD,ETHUSD` |
 | `RELAY_SECRET` | Yes | Long random shared secret; the calling app sends it as `x-relay-secret` |
 | `PORT` | No | Injected by Northflank; defaults to `8080` locally |
+| `DATA_DIR` | No | Directory for persisted candle JSONL files. Default `./data`. **On Northflank this must be a persistent volume mount** (see below) or history is lost on redeploy |
+| `HISTORY_MAX_BARS` | No | Retention cap per symbol/timeframe. Default `100000` |
+| `HISTORY_SEED_HOURS` | No | On boot, seed gaps from upstream M1 candles for this many hours. Default `168`; `0` disables |
 
 \* Broker credentials are required to create/re-warm a session when the
 account cools (`409 BROKER_ACCOUNT_NOT_HOT`), even if
@@ -110,3 +114,32 @@ without login, and 409 `BROKER_ACCOUNT_NOT_HOT` relogin-retry.
 - Upstream errors log status code and body (secrets scrubbed) so timeout
   vs 409 vs 5xx is visible in host logs.
 - Graceful shutdown on `SIGTERM`/`SIGINT`.
+
+## Candle persistence
+
+The relay builds bars from its own tick stream: M1 from ticks (bid prices,
+matching MT5 candle convention), aggregated to M5/M15/M30/H1/H4/D1 in UTC
+buckets. Closed bars append to JSONL files under `DATA_DIR`, one file per
+symbol/timeframe (`EURUSD_M1.jsonl`). On boot it seeds the pre-boot gap
+from upstream M1 candles (`HISTORY_SEED_HOURS`) and derives aggregates.
+`GET /history` serves the persisted bars with coverage, plus
+`bucketTimezone: "UTC"` and a `note` caveat in every response: H4/D1
+buckets are UTC, not broker server time — do not mix with broker daily
+bars without alignment. `/health` reports per-symbol/timeframe counts
+under `history` (no account ID).
+
+Storage is small: ~90 bytes/bar, M1 ≈ 2.9 MB per symbol-month, all
+timeframes ≈ 3.6 MB per symbol-month (~70 MB/month for 19 symbols),
+bounded by `HISTORY_MAX_BARS` retention per series.
+
+**Northflank volume step (required for durability):** the container
+filesystem is ephemeral — without a volume, history resets on every
+redeploy/restart. In Northflank: Service → **Volumes** → add a persistent
+volume (1 GB is years of headroom), mount it e.g. at `/data`, set
+`DATA_DIR=/data`, redeploy, then check `/health` shows
+`history.persistent: true` and counts growing. Keep **1 replica**: two
+replicas would double-write the same files. If `DATA_DIR` is unwritable
+(or a write fails mid-run) the relay degrades to in-memory bars and logs
+a loud `WARNING: … IN-MEMORY ONLY …` on stderr at startup/write failure,
+repeated verbatim in `/health` `history.error` with `persistent: false` —
+never a silent reset. Quoting and streaming are never affected.

@@ -14,6 +14,8 @@
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const TICKERALL_BASE = 'https://api.tickerall.com';
 const TICKERALL_WS = 'wss://api.tickerall.com/v1/stream';
@@ -33,6 +35,14 @@ function config(env = process.env) {
       .split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
     relaySecret: env.RELAY_SECRET || '',
     port: Number(env.PORT) || 8080,
+    // Candle persistence. DATA_DIR should point at a persistent volume on
+    // Northflank (see README); without one the container filesystem is
+    // ephemeral and history resets on redeploy/restart.
+    dataDir: env.DATA_DIR || './data',
+    historyMaxBars: Math.max(1000,
+      Number(env.HISTORY_MAX_BARS) || 100000), // per symbol/timeframe
+    historySeedHours: env.HISTORY_SEED_HOURS == null
+      ? 168 : Math.max(0, Number(env.HISTORY_SEED_HOURS) || 0),
   };
 }
 
@@ -64,6 +74,7 @@ const state = {
   ticks: new Map(), // brokerSymbol -> {bid,ask,spread,timestamp,seq,receivedAt}
   seqRuns: new Map(), // brokerSymbol -> {epoch, seq, ended:[]}
   candleCache: new Map(), // key -> {at, body}
+  history: null, // candle persistence store, set by initHistory()
   stopping: false,
 };
 
@@ -72,9 +83,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function log(...args) {
   console.log(new Date().toISOString(), '[relay]', ...args);
 }
+function logError(...args) {
+  console.error(new Date().toISOString(), '[relay] WARNING:', ...args);
+}
+// Loud, unambiguous fallback warning: repeated verbatim in
+// /health history.error so an in-memory reset can never be silent.
+function historyFallbackWarning(dir, cause) {
+  return 'WARNING: DATA_DIR unwritable (' + dir + ': ' + cause + '); ' +
+    'candle history is IN-MEMORY ONLY and will be lost on ' +
+    'restart/redeploy. Mount a persistent volume and set DATA_DIR to it.';
+}
+const HISTORY_BUCKET_TIMEZONE = 'UTC';
+const HISTORY_TZ_NOTE = 'H4/D1 buckets are UTC, not broker server time; ' +
+  'do not mix with broker daily bars without alignment.';
 function scrub(text, cfg) {
   let s = String(text == null ? '' : text);
-  for (const secret of [cfg.key, cfg.password, cfg.relaySecret]) {
+  for (const secret of [cfg.key, cfg.password, cfg.relaySecret, cfg.accountId, state.accountId]) {
     if (secret) s = s.split(secret).join('[redacted]');
   }
   return s.slice(0, 500);
@@ -271,6 +295,318 @@ async function ensureSession(cfg, force = false, fetchImpl = fetch) {
   return promise;
 }
 
+
+/* ---------------- candle persistence ----------------
+ * The relay is always-on and already receives every tick, so it builds
+ * bars itself: M1 from the tick stream (bid prices, matching MT5 candle
+ * convention), aggregated to M5/M15/M30/H1/H4/D1 (UTC buckets). Closed
+ * bars append to JSONL files under DATA_DIR, one file per symbol/timeframe
+ * (EURUSD_M1.jsonl). In a few weeks this is real scalping-timeframe
+ * history no provider hands out in one fetch.
+ *
+ * Storage: one JSONL bar is ~90 bytes. M1 for one symbol is ~31,680
+ * trading minutes/month (~2.9 MB); all timeframes together ~3.6 MB per
+ * symbol-month, so 19 symbols is roughly 70 MB/month before retention.
+ *
+ * Northflank: the container filesystem is EPHEMERAL. Mount a persistent
+ * volume and set DATA_DIR to its mount path, or history resets on every
+ * redeploy/restart. If DATA_DIR is unwritable the relay degrades to
+ * in-memory bars (capped by the same retention) and says so in /health;
+ * quoting/streaming are never affected.
+ */
+const HISTORY_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
+const HISTORY_TF_MS = {
+  M1: 60000, M5: 300000, M15: 900000, M30: 1800000,
+  H1: 3600000, H4: 14400000, D1: 86400000,
+};
+
+function bucketStart(ts, timeframe) {
+  const ms = HISTORY_TF_MS[timeframe];
+  return Math.floor(ts / ms) * ms;
+}
+function historyKey(symbol, timeframe) { return symbol + '|' + timeframe; }
+function historyFile(dir, symbol, timeframe) {
+  const safe = String(symbol).replace(/[^A-Z0-9._-]/gi, '_');
+  return path.join(dir, safe + '_' + timeframe + '.jsonl');
+}
+function validBar(b) {
+  return b && isFinite(b.t) && isFinite(b.o) && isFinite(b.h) &&
+    isFinite(b.l) && isFinite(b.c);
+}
+function parseBarLine(line) {
+  try {
+    const b = JSON.parse(line);
+    if (!validBar(b)) return null;
+    return { t: +b.t, o: +b.o, h: +b.h, l: +b.l, c: +b.c, v: +b.v || 0 };
+  } catch { return null; }
+}
+
+function initHistory(cfg) {
+  const store = {
+    dir: cfg.dataDir, writable: false, loaded: false, error: null,
+    maxBars: cfg.historyMaxBars || 100000,
+    series: new Map(), // key -> {symbol,timeframe,count,firstT,lastT}
+    memory: new Map(), // key -> bars[] (fallback when disk unwritable)
+    open: new Map(),   // key -> forming bar (never persisted until closed)
+  };
+  state.history = store;
+  try {
+    fs.mkdirSync(store.dir, { recursive: true });
+    // Probe writability without touching data files.
+    const probe = path.join(store.dir, '.write-probe');
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    store.writable = true;
+    for (const name of fs.readdirSync(store.dir)) {
+      const m = /^(.+)_(M1|M5|M15|M30|H1|H4|D1)\.jsonl$/.exec(name);
+      if (!m) continue;
+      const symbol = m[1], timeframe = m[2];
+      let count = 0, firstT = null, lastT = null;
+      for (const line of fs.readFileSync(path.join(store.dir, name), 'utf8')
+        .split('\n')) {
+        const b = line && parseBarLine(line);
+        if (!b) continue;
+        count += 1;
+        if (firstT == null) firstT = b.t;
+        lastT = b.t;
+      }
+      if (count) {
+        store.series.set(historyKey(symbol, timeframe),
+          { symbol, timeframe, count, firstT, lastT });
+      }
+    }
+  } catch (e) {
+    store.writable = false;
+    store.error = historyFallbackWarning(store.dir,
+      String(e.code || e.message || e));
+    logError(store.error);
+  }
+  store.loaded = true;
+  const total = [...store.series.values()]
+    .reduce((a, x) => a + x.count, 0);
+  if (store.writable) {
+    log('history: persisting to', store.dir, total, 'bars loaded');
+  } else {
+    logError(store.error || historyFallbackWarning(store.dir, 'not writable'));
+    log('history: in-memory only,', total, 'bars loaded');
+  }
+  return store;
+}
+
+function seriesMeta(store, symbol, timeframe) {
+  const key = historyKey(symbol, timeframe);
+  let meta = store.series.get(key);
+  if (!meta) {
+    meta = { symbol, timeframe, count: 0, firstT: null, lastT: null };
+    store.series.set(key, meta);
+  }
+  return meta;
+}
+
+function readHistoryBars(symbol, timeframe) {
+  const store = state.history;
+  if (!store) return [];
+  const key = historyKey(symbol, timeframe);
+  if (!store.writable) return [...(store.memory.get(key) || [])];
+  try {
+    return fs.readFileSync(historyFile(store.dir, symbol, timeframe), 'utf8')
+      .split('\n').map(parseBarLine).filter(Boolean);
+  } catch { return []; }
+}
+
+function rewriteHistory(symbol, timeframe, bars) {
+  const store = state.history;
+  const key = historyKey(symbol, timeframe);
+  const trimmed = bars.slice(-store.maxBars);
+  if (store.writable) {
+    const file = historyFile(store.dir, symbol, timeframe);
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, trimmed.map((b) => JSON.stringify(b)).join('\n') +
+      (trimmed.length ? '\n' : ''));
+    fs.renameSync(tmp, file);
+  } else {
+    store.memory.set(key, trimmed);
+  }
+  const meta = seriesMeta(store, symbol, timeframe);
+  meta.count = trimmed.length;
+  meta.firstT = trimmed.length ? trimmed[0].t : null;
+  meta.lastT = trimmed.length ? trimmed[trimmed.length - 1].t : null;
+  return trimmed;
+}
+
+// Append one closed bar. Bars at/before the last persisted timestamp are
+// duplicates (seed overlap, replay) and are skipped.
+function appendHistoryBar(symbol, timeframe, bar) {
+  const store = state.history;
+  if (!store || !validBar(bar)) return false;
+  const meta = seriesMeta(store, symbol, timeframe);
+  if (meta.lastT != null && bar.t <= meta.lastT) return false;
+  try {
+    if (store.writable) {
+      fs.appendFileSync(historyFile(store.dir, symbol, timeframe),
+        JSON.stringify(bar) + '\n');
+    } else {
+      const key = historyKey(symbol, timeframe);
+      const arr = store.memory.get(key) || [];
+      arr.push(bar);
+      store.memory.set(key, arr.slice(-store.maxBars));
+    }
+  } catch (e) {
+    // Disk failed mid-run (volume full/unmounted): degrade, never crash
+    // the price stream for a history write.
+    store.writable = false;
+    store.error = historyFallbackWarning(store.dir,
+      'write failed: ' + String(e.code || e.message || e));
+    logError(store.error);
+    const key = historyKey(symbol, timeframe);
+    const arr = store.memory.get(key) || [];
+    arr.push(bar);
+    store.memory.set(key, arr.slice(-store.maxBars));
+  }
+  meta.count += 1;
+  if (meta.firstT == null) meta.firstT = bar.t;
+  meta.lastT = bar.t;
+  // Retention: trim in batches so rewrites stay rare.
+  if (meta.count > store.maxBars + 1000) {
+    rewriteHistory(symbol, timeframe, readHistoryBars(symbol, timeframe));
+  }
+  return true;
+}
+
+// Merge seed bars (may be older than what is persisted): union by t,
+// existing bars win, sorted, retention-capped, file rewritten once.
+function mergeHistoryBars(symbol, timeframe, bars) {
+  const store = state.history;
+  if (!store) return 0;
+  const existing = readHistoryBars(symbol, timeframe);
+  const byT = new Map();
+  for (const b of bars) if (validBar(b)) byT.set(b.t, b);
+  for (const b of existing) byT.set(b.t, b); // persisted bars win
+  const merged = [...byT.values()].sort((a, b) => a.t - b.t);
+  rewriteHistory(symbol, timeframe, merged);
+  return Math.max(0, merged.length - existing.length); // newly added
+}
+
+// Feed one accepted tick into bar building for every timeframe. A tick in
+// a later bucket closes the forming bar; late ticks (older bucket) are
+// ignored for history. Empty buckets produce no bar (market closed).
+function ingestTickHistory(tick) {
+  const store = state.history;
+  if (!store || !tick || tick.staleFrame) return;
+  const price = tick.bid;
+  for (const timeframe of HISTORY_TIMEFRAMES) {
+    const key = historyKey(tick.symbol, timeframe);
+    const bucket = bucketStart(tick.timestamp, timeframe);
+    let bar = store.open.get(key);
+    if (bar && bucket < bar.t) continue; // late tick
+    if (bar && bucket > bar.t) {
+      appendHistoryBar(tick.symbol, timeframe, bar);
+      bar = null;
+    }
+    if (!bar) {
+      bar = { t: bucket, o: price, h: price, l: price, c: price, v: 0 };
+      store.open.set(key, bar);
+    }
+    bar.h = Math.max(bar.h, price);
+    bar.l = Math.min(bar.l, price);
+    bar.c = price;
+    bar.v += 1; // tick count; broker tick volume is not in the tick frame
+  }
+}
+
+function aggregateBars(bars, timeframe) {
+  const byBucket = new Map();
+  for (const b of [...bars].sort((a, b) => a.t - b.t)) {
+    const bucket = bucketStart(b.t, timeframe);
+    let agg = byBucket.get(bucket);
+    if (!agg) {
+      agg = { t: bucket, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v || 0 };
+      byBucket.set(bucket, agg);
+    } else {
+      agg.h = Math.max(agg.h, b.h);
+      agg.l = Math.min(agg.l, b.l);
+      agg.c = b.c;
+      agg.v += b.v || 0;
+    }
+  }
+  return [...byBucket.values()];
+}
+
+function parseUpstreamCandles(d) {
+  return ((d && d.candles) || []).map((r) => {
+    let t = r.timestamp != null ? r.timestamp
+      : (r.time != null ? r.time : r.t);
+    t = typeof t === 'string' ? Date.parse(t) : +t;
+    if (t > 0 && t < 1e12) t *= 1000;
+    return {
+      t, o: +r.open, h: +r.high, l: +r.low, c: +r.close,
+      v: +(r.volume != null ? r.volume
+        : (r.tickVolume != null ? r.tickVolume : 0)) || 0,
+    };
+  }).filter(validBar);
+}
+
+// Seed on boot from upstream M1 candles to fill the gap before this
+// process started (or while it was down), then derive aggregates from
+// those M1 bars. Background and sequential: one call per symbol, well
+// inside the candle budget. Failure is logged, never fatal.
+async function seedHistory(cfg, fetchImpl = fetch) {
+  const store = state.history;
+  if (!store || !cfg.historySeedHours) return { seeded: 0 };
+  let seeded = 0;
+  try {
+    const sess = await ensureSession(cfg, false, fetchImpl);
+    for (const symbol of cfg.symbols) {
+      if (state.stopping) break;
+      try {
+        const qs = 'symbol=' + encodeURIComponent(symbol) +
+          '&timeframe=M1&hours=' + cfg.historySeedHours;
+        const d = await taFetch(cfg,
+          '/v1/accounts/' + encodeURIComponent(sess.accountId) +
+          '/candles?' + qs, {}, false, fetchImpl);
+        const now = Date.now();
+        const closed = parseUpstreamCandles(d)
+          .filter((b) => b.t + HISTORY_TF_MS.M1 <= now);
+        if (!closed.length) continue;
+        mergeHistoryBars(symbol, 'M1', closed);
+        for (const timeframe of HISTORY_TIMEFRAMES.slice(1)) {
+          mergeHistoryBars(symbol, timeframe,
+            aggregateBars(closed, timeframe)
+              .filter((b) => b.t + HISTORY_TF_MS[timeframe] <= now));
+        }
+        seeded += closed.length;
+      } catch (e) {
+        log('history seed', symbol, 'failed:', scrub(e.message, cfg));
+      }
+    }
+  } catch (e) {
+    log('history seed skipped:', scrub(e.message, cfg));
+  }
+  log('history seed complete:', seeded, 'M1 bars fetched');
+  return { seeded };
+}
+
+function historyHealth() {
+  const store = state.history;
+  if (!store) return { enabled: false };
+  const counts = {};
+  let totalBars = 0;
+  for (const meta of store.series.values()) {
+    if (!counts[meta.symbol]) counts[meta.symbol] = {};
+    counts[meta.symbol][meta.timeframe] = meta.count;
+    totalBars += meta.count;
+  }
+  return {
+    enabled: true,
+    writable: store.writable,
+    persistent: store.writable, // false = ephemeral/in-memory, see README
+    error: store.error,
+    maxBarsPerSeries: store.maxBars,
+    totalBars,
+    counts,
+  };
+}
+
 /* ---------------- tick handling ---------------- */
 function acceptTick(frame) {
   if (!frame || (frame.type !== 'tick' && frame.stale !== true)) return null;
@@ -312,6 +648,7 @@ function acceptTick(frame) {
     receivedAt: Date.now(),
   };
   state.ticks.set(symbol, tick);
+  ingestTickHistory(tick);
   state.lastTickAt = tick.receivedAt;
   state.watchdogDelay = NO_TICK_WATCHDOG_MS; // ticks are flowing again
   return tick;
@@ -601,6 +938,7 @@ function createServer(cfg, deps = {}) {
           noTickWatchdogFires: state.watchdogFires,
           noTickWatchdogDelaySec: Math.round(
             (state.watchdogDelay || NO_TICK_WATCHDOG_MS) / 1000),
+          history: historyHealth(),
           configured: {
             key: !!cfg.key,
             accountId: !!cfg.accountId,
@@ -642,6 +980,42 @@ function createServer(cfg, deps = {}) {
           provider: 'TickerAll (MT5 broker)',
         });
       }
+      if (url.pathname === '/history') {
+        const symbol = String(url.searchParams.get('symbol') || '')
+          .toUpperCase();
+        const timeframe = String(url.searchParams.get('timeframe') || 'M1')
+          .toUpperCase();
+        if (!symbol) return sendJson(res, 400, { error: 'symbol required' });
+        if (!HISTORY_TIMEFRAMES.includes(timeframe)) {
+          return sendJson(res, 400, {
+            error: 'timeframe must be one of ' + HISTORY_TIMEFRAMES.join(' '),
+          });
+        }
+        const limit = Math.min(50000, Math.max(1,
+          Number(url.searchParams.get('limit')) || 1000));
+        const all = readHistoryBars(symbol, timeframe);
+        const bars = all.slice(-limit);
+        const store = state.history;
+        const forming = store
+          ? store.open.get(historyKey(symbol, timeframe)) || null : null;
+        return sendJson(res, 200, {
+          symbol,
+          timeframe,
+          provider: 'TickerAll relay (persisted broker bars)',
+          candles: bars,
+          forming,
+          coverage: {
+            from: all.length ? all[0].t : null,
+            to: all.length ? all[all.length - 1].t : null,
+            count: all.length,
+            returned: bars.length,
+          },
+          persistent: !!(store && store.writable),
+          bucketTimezone: HISTORY_BUCKET_TIMEZONE,
+          note: HISTORY_TZ_NOTE,
+          timestamp: Date.now(),
+        });
+      }
       if (url.pathname === '/candles') {
         return await handleCandles(cfg, url, res, fetchImpl);
       }
@@ -663,11 +1037,14 @@ function main() {
   if (!cfg.relaySecret) {
     log('WARNING: RELAY_SECRET not set; price endpoints fail closed (401)');
   }
+  initHistory(cfg);
   const server = createServer(cfg);
   server.listen(cfg.port, () => {
     log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
   });
   connectStream(cfg);
+  // Fill pre-boot gaps from upstream M1 candles in the background.
+  seedHistory(cfg).catch((e) => log('history seed error:', scrub(e.message, cfg)));
 
   const shutdown = (signal) => {
     log('shutdown', signal);
@@ -687,5 +1064,8 @@ module.exports = {
   config, state, acceptTick, quoteView, secretOk, backoffMs,
   ensureSession, accountHotState, tryAlwaysHot, taFetch, createServer, connectStream,
   armNoTickWatchdog, rewarmOrReconnect, nextWatchdogDelay,
+  initHistory, ingestTickHistory, appendHistoryBar, mergeHistoryBars,
+  readHistoryBars, aggregateBars, bucketStart, seedHistory, historyHealth,
+  parseUpstreamCandles, HISTORY_TIMEFRAMES, HISTORY_TF_MS,
   DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS, MAX_WATCHDOG_MS,
 };
