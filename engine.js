@@ -1,0 +1,1014 @@
+/* Elliott Wave AI PRO — deterministic analysis engine (no dependencies).
+   Honesty rules: cardinal-rule violations reject counts; ambiguous
+   corrections are NOT CONFIRMED; confluence score is not a probability. */
+(function (global) {
+/**
+ * @typedef {Object} FeedStatus
+ * @property {string} symbol @property {string} provider
+ * @property {'LIVE'|'DELAYED'|'STALE'|'UNAVAILABLE'} status
+ * @property {number} timestamp epoch ms of last provider update
+ * @property {number} serverTime epoch ms when classified
+ * @property {number} latencyMs serverTime-timestamp (never negative)
+ * @property {boolean} signalAllowed true only for fresh LIVE data
+ * @property {string|null} reason why signals are blocked, if any
+ * @property {number|null} bid @property {number|null} ask
+ * @property {number|null} spread ask-bid, normalized precision
+ * @property {number|null} decimals display decimals for the instrument
+ *
+ * @typedef {Object} WaveCandidate
+ * @property {'impulse'|'diagonal'|'correction'} kind
+ * @property {string} name @property {1|-1|0} direction
+ * @property {Array<{i:number,t:number,p:number,type:'H'|'L'}>} pivots
+ * @property {string[]} labels
+ * @property {'primary'|'alternative'|'suppressed'} layer
+ * @property {boolean} valid @property {boolean} renderable
+ * @property {number} confidence 0..1 rule/evidence confidence, NOT win probability
+ * @property {number|null} invalidation price that kills the count
+ * @property {Array<{name:string,pass:boolean,detail:string}>} rules
+ * @property {string[]} violations
+ *
+ * @typedef {Object} MTFMatrix
+ * @property {Array<{tf:string,weight:number,bias:number,direction:string,score:number,verdict:string}>} rows
+ * @property {number} weightedBias -1..1 @property {number} alignment 0..1
+ * @property {number} conflict 0..1 @property {boolean} htfGatePass
+ * @property {'ALIGNED'|'MIXED'|'CONFLICTING'} state
+ *
+ * @typedef {Object} SignalVerdict
+ * @property {'BUY'|'SELL'|'NO TRADE'|'CONFLICTING / NO TRADE'} verdict
+ * @property {number} score 0..100, capped under MTF conflict
+ * @property {Object<string,number>} subMetrics transparent components summing to score
+ * @property {string[]} present @property {string[]} missing
+ * @property {Object|null} signal entry/sl/tp/rr or null (never on invalid counts)
+ * @property {string|null} blockReason
+ */
+
+'use strict';
+const FIB = [0.236,0.382,0.5,0.618,0.786,1,1.272,1.618,2,2.618,4.236];
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const pct=(a,b)=>b===0?0:Math.abs(a)/Math.abs(b);
+
+function atr(candles,n=14){
+  if(candles.length<2)return 0;let s=0,c=0;
+  for(let i=Math.max(1,candles.length-n);i<candles.length;i++){
+    const h=candles[i].h,l=candles[i].l,pc=candles[i-1].c;
+    s+=Math.max(h-l,Math.abs(h-pc),Math.abs(l-pc));c++;
+  }return c?s/c:0;
+}
+/* Swing pivots: fractal strength k, then enforce alternation keeping extremes. */
+function pivots(candles,k=2){
+  const raw=[];
+  for(let i=k;i<candles.length-k;i++){
+    let hi=true,lo=true;
+    for(let j=i-k;j<=i+k;j++){if(j===i)continue;
+      if(candles[j].h>=candles[i].h)hi=false;
+      if(candles[j].l<=candles[i].l)lo=false;}
+    if(hi)raw.push({i,t:candles[i].t,p:candles[i].h,type:'H'});
+    if(lo)raw.push({i,t:candles[i].t,p:candles[i].l,type:'L'});
+  }
+  const out=[];
+  for(const p of raw){
+    const last=out[out.length-1];
+    if(last&&last.type===p.type){
+      if((p.type==='H'&&p.p>last.p)||(p.type==='L'&&p.p<last.p))out[out.length-1]=p;
+    }else out.push(p);
+  }
+  return out;
+}
+/* Filter pivots by minimum swing size (ATR multiple) for a cleaner degree. */
+function significantPivots(candles,mult=1.2){
+  const a=atr(candles,50)||0;let ps=pivots(candles,2);
+  if(!a)return ps;
+  let changed=true;
+  while(changed&&ps.length>3){changed=false;
+    for(let i=1;i<ps.length;i++){
+      if(Math.abs(ps[i].p-ps[i-1].p)<a*mult){
+        // drop the smaller leg's inner pivot pair conservatively
+        ps.splice(i,1);changed=true;break;
+      }
+    }
+    // re-alternate
+    const out=[];
+    for(const p of ps){const l=out[out.length-1];
+      if(l&&l.type===p.type){if((p.type==='H'&&p.p>l.p)||(p.type==='L'&&p.p<l.p))out[out.length-1]=p;}
+      else out.push(p);}
+    ps=out;
+  }
+  return ps;
+}
+function legs(ps){const L=[];for(let i=1;i<ps.length;i++)L.push({from:ps[i-1],to:ps[i],len:Math.abs(ps[i].p-ps[i-1].p),dir:ps[i].p>ps[i-1].p?1:-1});return L;}
+
+/* Cardinal rules for a 5-wave impulse given 6 pivot points p0..p5. */
+function validateImpulse(p){
+  const dir=p[1].p>p[0].p?1:-1;
+  const L=[1,2,3,4,5].map(i=>Math.abs(p[i].p-p[i-1].p));
+  const rules=[];
+  const r1=dir>0?p[2].p>p[0].p:p[2].p<p[0].p;
+  rules.push({name:'Wave 2 does not retrace beyond Wave 1 origin',pass:r1,
+    detail:`W2 end ${fmt(p[2].p)} vs origin ${fmt(p[0].p)}`});
+  const r2=!(L[2]<L[0]&&L[2]<L[4]);
+  rules.push({name:'Wave 3 is not the shortest of 1, 3, 5',pass:r2,
+    detail:`|W1|=${fmt(L[0])} |W3|=${fmt(L[2])} |W5|=${fmt(L[4])}`});
+  const overlap=dir>0?p[4].p<p[1].p:p[4].p>p[1].p;
+  rules.push({name:'Wave 4 does not overlap Wave 1 territory (standard impulse)',pass:!overlap,
+    detail:`W4 end ${fmt(p[4].p)} vs W1 end ${fmt(p[1].p)}`});
+  // alternation of direction sanity
+  const dirs=[1,2,3,4,5].map(i=>Math.sign(p[i].p-p[i-1].p));
+  const alt=dirs[0]===dir&&dirs[1]===-dir&&dirs[2]===dir&&dirs[3]===-dir&&dirs[4]===dir;
+  return {dir,lengths:L,rules,overlap,alternating:alt,valid:r1&&r2&&!overlap&&alt,
+    diagonalCandidate:r1&&r2&&overlap&&alt};
+}
+function fmt(v){if(!isFinite(v))return '—';const a=Math.abs(v);
+  return a>=1000?v.toLocaleString('en-US',{maximumFractionDigits:2}):
+    a>=10?v.toFixed(3):a>=1?v.toFixed(4):v.toFixed(5);}
+
+/* Diagonal check: converging/diverging boundary lines + overlap + 3-wave-ish legs. */
+function diagonalType(p){
+  const v=validateImpulse(p);if(!v.diagonalCandidate)return null;
+  const dir=v.dir;
+  const upperSlope=(p[3].p-p[1].p)/Math.max(1,p[3].i-p[1].i);
+  const lowerSlope=(p[4].p-p[2].p)/Math.max(1,p[4].i-p[2].i);
+  const converging=dir>0?upperSlope<lowerSlope:upperSlope>lowerSlope;
+  const expanding=dir>0?upperSlope>lowerSlope:upperSlope<lowerSlope;
+  if(!converging&&!expanding)return null;
+  // Ending diagonals contract; leading diagonals may expand. Position decides label.
+  return {kind:converging?'Ending Diagonal':'Leading Diagonal',converging,
+    note:converging?'Boundary lines converge with Wave 4 overlap — diagonal geometry validated.':
+      'Boundary lines expand with Wave 4 overlap — leading-diagonal geometry candidate.'};
+}
+
+/* Corrective classification from pivot sequences.
+   A,B,C = last 3 legs (4 pivots). Ratios decide flat family strictly. */
+function classifyCorrection(ps,price){
+  const none={name:'CORRECTIVE PATTERN NOT CONFIRMED',confirmed:false,evidence:[],fib:{}};
+  if(ps.length<4)return none;
+  // Triangle: last 5 legs / 6 pivots A-B-C-D-E
+  if(ps.length>=6){
+    const q=ps.slice(-6),L=legs(q);
+    const highs=q.filter(x=>x.type==='H'),lows=q.filter(x=>x.type==='L');
+    if(highs.length>=2&&lows.length>=2){
+      const hDown=highs[highs.length-1].p<highs[0].p, lUp=lows[lows.length-1].p>lows[0].p;
+      const hUp=highs[highs.length-1].p>highs[0].p, lDown=lows[lows.length-1].p<lows[0].p;
+      const shrinking=L[4].len<L[0].len*0.9, growing=L[4].len>L[0].len*1.1;
+      const flatTop=Math.abs(highs[highs.length-1].p-highs[0].p)<0.15*L[0].len;
+      const flatBot=Math.abs(lows[lows.length-1].p-lows[0].p)<0.15*L[0].len;
+      let name=null;
+      if(hDown&&lUp&&shrinking)name=flatTop||flatBot?'Barrier Triangle':'Contracting Triangle';
+      else if(hUp&&lDown&&growing)name='Expanding Triangle';
+      else if((hDown&&lDown)||(hUp&&lUp))name='Running Triangle';
+      if(name)return {name,confirmed:true,waves:'A-B-C-D-E',pivots:q,
+        evidence:[`Boundaries ${hDown?'falling highs':'rising highs'} / ${lUp?'rising lows':'falling lows'}`,
+          `Leg contraction ratio E/A = ${(L[4].len/L[0].len).toFixed(2)}`],
+        fib:{'E/A':+(L[4].len/L[0].len).toFixed(3)},
+        complete:true,invalidation:q[4].p,
+        expected:'Thrust in direction of prior trend after wave E.'};
+    }
+  }
+  // Combination W-X-Y / W-X-Y-X-Z: 5 or 7 legs with X retracing < 100% of W and Y shorter/sideways
+  if(ps.length>=6){
+    const q=ps.slice(-6),L=legs(q);
+    const xRetrace=pct(L[1].len,L[0].len), yRatio=pct(L[2].len,L[0].len);
+    if(xRetrace>0.382&&xRetrace<1&&yRatio<1.1&&L[3]&&L[4]){
+      const deep=L[2].len>L[0].len*1.05&&L[4].len>L[2].len*1.05;
+      return {name:deep?'Double Zigzag (W-X-Y)':'Double Three (W-X-Y)',confirmed:true,
+        waves:'W-X-Y',pivots:q,
+        evidence:[`X retraces ${(xRetrace*100).toFixed(1)}% of W`,`Y/W = ${yRatio.toFixed(2)}`],
+        fib:{'X/W':+xRetrace.toFixed(3),'Y/W':+yRatio.toFixed(3)},complete:true,
+        invalidation:q[0].p,expected:'Resumption of higher-degree trend if combination complete.'};
+    }
+  }
+  // ABC family: last 4 pivots
+  const q=ps.slice(-4),[p0,p1,p2,p3]=q;
+  const A=Math.abs(p1.p-p0.p),B=Math.abs(p2.p-p1.p),C=Math.abs(p3.p-p2.p);
+  if(!A||!B)return none;
+  const bRetrace=B/A, cVsA=C/A;
+  const dirA=p1.p>p0.p?1:-1;
+  const bBeyond=dirA>0?p2.p<p0.p:p2.p>p0.p;         // B beyond origin of A
+  const cBeyondAEnd=dirA>0?p3.p>p1.p:p3.p<p1.p;    // C beyond end of A (same dir as A)
+  const fib={'B/A':+bRetrace.toFixed(3),'C/A':+cVsA.toFixed(3)};
+  const ev=[`B retraces ${(bRetrace*100).toFixed(1)}% of A`,`C = ${(cVsA*100).toFixed(1)}% of A`];
+  let name=null,expected='';
+  if(bRetrace<0.9&&cVsA>=0.9){name='Zigzag (5-3-5)';expected='Sharp correction; watch for impulse resumption opposite A if C complete.';}
+  else if(bBeyond&&!cBeyondAEnd){name='Running Flat (3-3-5)';expected='Strong underlying trend; C fails to retrace A — trend resumption favored.';}
+  else if(bBeyond&&cBeyondAEnd){name='Expanded Flat (3-3-5)';expected='B exceeded A origin and C exceeded A end — volatile, trend resumption after C.';}
+  else if(bRetrace>=0.9&&bRetrace<=1.05&&cVsA>=0.85&&cVsA<=1.15){name='Regular Flat (3-3-5)';expected='Sideways correction near completion; trend resumption expected.';}
+  if(!name)return {...none,evidence:ev,fib,pivots:q};
+  // completion: price has moved away from C extreme by > 38.2% of C
+  const away=dirA>0?price<p3.p-0.382*C:price>p3.p+0.382*C;
+  return {name,confirmed:true,waves:'A-B-C',pivots:q,evidence:ev,fib,
+    complete:away,invalidation:p3.p,expected,
+    status:away?'Complete (price left C extreme)':'Developing / C may still extend'};
+}
+
+function priceAction(candles,ps){
+  const highs=ps.filter(p=>p.type==='H'),lows=ps.filter(p=>p.type==='L');
+  const seq=[];
+  for(let i=1;i<ps.length;i++){
+    const prevSame=[...ps.slice(0,i)].reverse().find(p=>p.type===ps[i].type);
+    if(!prevSame)continue;
+    if(ps[i].type==='H')seq.push(ps[i].p>prevSame.p?'HH':'LH');
+    else seq.push(ps[i].p>prevSame.p?'HL':'LL');
+  }
+  const lastSeq=seq.slice(-4);
+  let structure='Range / unclear';
+  if(lastSeq.includes('HH')&&lastSeq.includes('HL')&&!lastSeq.includes('LL'))structure='Bullish (HH + HL)';
+  if(lastSeq.includes('LL')&&lastSeq.includes('LH')&&!lastSeq.includes('HH'))structure='Bearish (LL + LH)';
+  const price=candles[candles.length-1].c;
+  const lastHigh=highs[highs.length-1],lastLow=lows[lows.length-1];
+  const prevHigh=highs[highs.length-2],prevLow=lows[lows.length-2];
+  let bos=null,choch=null;
+  if(lastHigh&&price>lastHigh.p)bos='Bullish BOS (close above last swing high '+fmt(lastHigh.p)+')';
+  if(lastLow&&price<lastLow.p)bos='Bearish BOS (close below last swing low '+fmt(lastLow.p)+')';
+  if(structure.startsWith('Bearish')&&prevHigh&&price>prevHigh.p)choch='Bullish CHoCH';
+  if(structure.startsWith('Bullish')&&prevLow&&price<prevLow.p)choch='Bearish CHoCH';
+  // candle patterns on last closed candle
+  const c=candles[candles.length-2]||candles[candles.length-1];
+  const p=candles[candles.length-3]||c;
+  const body=Math.abs(c.c-c.o),range=Math.max(1e-12,c.h-c.l);
+  const patterns=[];
+  if(body/range<0.3&&(Math.max(c.o,c.c)-c.l)>2*body&&(c.h-Math.max(c.o,c.c))<body)patterns.push('Pin bar (bullish rejection)');
+  if(body/range<0.3&&(c.h-Math.min(c.o,c.c))>2*body&&(Math.min(c.o,c.c)-c.l)<body)patterns.push('Pin bar (bearish rejection)');
+  if(c.c>c.o&&p.c<p.o&&c.c>p.o&&c.o<p.c)patterns.push('Bullish engulfing');
+  if(c.c<c.o&&p.c>p.o&&c.c<p.o&&c.o>p.c)patterns.push('Bearish engulfing');
+  if(c.h<p.h&&c.l>p.l)patterns.push('Inside bar');
+  // support / resistance from pivot clusters
+  const sr=[...highs.slice(-3).map(x=>({level:x.p,kind:'Resistance'})),
+            ...lows.slice(-3).map(x=>({level:x.p,kind:'Support'}))]
+            .sort((a,b)=>Math.abs(a.level-price)-Math.abs(b.level-price)).slice(0,4);
+  const a=atr(candles);
+  const displacement=a>0&&body>1.5*a;
+  return {structure,sequence:lastSeq,bos,choch,patterns,sr,displacement,
+    lastHigh:lastHigh?lastHigh.p:null,lastLow:lastLow?lastLow.p:null};
+}
+
+function smc(candles,ps){
+  const items=[];const price=candles[candles.length-1].c;const a=atr(candles)||price*0.001;
+  // Fair Value Gaps: 3-candle imbalance, meaningful size vs ATR, unfilled
+  for(let i=candles.length-2;i>Math.max(1,candles.length-60);i--){
+    const c1=candles[i-1],c3=candles[i+1];if(!c3)continue;
+    if(c3.l>c1.h&&(c3.l-c1.h)>0.25*a){
+      const filled=candles.slice(i+2).some(x=>x.l<=c1.h);
+      items.push({kind:'Bullish FVG',range:[c1.h,c3.l],valid:!filled,
+        note:filled?'Filled / mitigated':'Unfilled imbalance below price action'});
+      break;
+    }
+    if(c3.h<c1.l&&(c1.l-c3.h)>0.25*a){
+      const filled=candles.slice(i+2).some(x=>x.h>=c1.l);
+      items.push({kind:'Bearish FVG',range:[c3.h,c1.l],valid:!filled,
+        note:filled?'Filled / mitigated':'Unfilled imbalance above price action'});
+      break;
+    }
+  }
+  // Order block: last opposite candle before a displacement BOS leg
+  for(let i=candles.length-3;i>Math.max(2,candles.length-80);i--){
+    const c=candles[i],next=candles[i+1];
+    const disp=Math.abs(next.c-next.o)>1.5*a;
+    if(disp&&next.c>next.o&&c.c<c.o){items.push({kind:'Bullish Order Block',range:[c.l,c.h],valid:price>c.l,note:'Last down candle before bullish displacement'});break;}
+    if(disp&&next.c<next.o&&c.c>c.o){items.push({kind:'Bearish Order Block',range:[c.l,c.h],valid:price<c.h,note:'Last up candle before bearish displacement'});break;}
+  }
+  // Liquidity: equal highs/lows + sweeps
+  const highs=ps.filter(p=>p.type==='H').slice(-4),lows=ps.filter(p=>p.type==='L').slice(-4);
+  for(let i=1;i<highs.length;i++)if(Math.abs(highs[i].p-highs[i-1].p)<0.3*a)
+    items.push({kind:'Equal Highs (buy-side liquidity)',range:[highs[i].p,highs[i].p],valid:price<highs[i].p,note:'Resting stops above equal highs'});
+  for(let i=1;i<lows.length;i++)if(Math.abs(lows[i].p-lows[i-1].p)<0.3*a)
+    items.push({kind:'Equal Lows (sell-side liquidity)',range:[lows[i].p,lows[i].p],valid:price>lows[i].p,note:'Resting stops below equal lows'});
+  const last=candles[candles.length-1];
+  const lh=highs[highs.length-1],ll=lows[lows.length-1];
+  if(ll&&last.l<ll.p&&last.c>ll.p)items.push({kind:'Sell-side liquidity sweep',range:[last.l,ll.p],valid:true,note:'Wick below swing low, close back above'});
+  if(lh&&last.h>lh.p&&last.c<lh.p)items.push({kind:'Buy-side liquidity sweep',range:[lh.p,last.h],valid:true,note:'Wick above swing high, close back below'});
+  // Premium / discount of recent range
+  const win=candles.slice(-100);
+  const hi=Math.max(...win.map(x=>x.h)),lo=Math.min(...win.map(x=>x.l));
+  const eq=(hi+lo)/2;
+  const zone=price>eq?'Premium (above equilibrium)':'Discount (below equilibrium)';
+  return {items,zone,equilibrium:eq,range:[lo,hi]};
+}
+
+function fibonacci(ps,price){
+  if(ps.length<2)return{levels:[],confluence:null};
+  const a=ps[ps.length-2],b=ps[ps.length-1];
+  const lo=Math.min(a.p,b.p),hi=Math.max(a.p,b.p),span=hi-lo;
+  const up=b.p>a.p;
+  const levels=FIB.map(r=>({ratio:r,price:up?hi-span*r:lo+span*r,
+    kind:r<=1?'retracement':'extension'}));
+  // confluence: price near >=2 levels within 0.35 ATR handled by caller w/ atr
+  return {from:a,to:b,levels};
+}
+
+
+/* ---------- unified feed classification / precision ---------- */
+function decimalsForSymbol(sym){sym=String(sym||'').toUpperCase();
+  if(sym.endsWith('/JPY'))return 3;if(sym==='XAU/USD')return 2;
+  if(sym==='XAG/USD')return 3;if(/^[A-Z]{3}\/[A-Z]{3}$/.test(sym))return 5;
+  if(/\/(USDT|USDC)$/.test(sym))return null;return 2;}
+function normalizeQuote(q,symbol){
+  if(!q)return null;const sym=symbol||q.symbol||'';
+  const d=decimalsForSymbol(sym);
+  const round=v=>v==null||!isFinite(v)?null:(d==null?+v:+Number(v).toFixed(d));
+  const bid=round(q.bid),ask=round(q.ask);
+  const spread=(bid!=null&&ask!=null)?round(Math.max(0,ask-bid)):round(q.spread);
+  const price=round(q.price!=null?q.price:(bid!=null&&ask!=null?(bid+ask)/2:null));
+  return {...q,symbol:sym,price,bid,ask,spread,decimals:d};
+}
+function classifyFeed(q,opts={}){
+  const now=opts.now??Date.now(),threshold=opts.staleMs??60000;
+  if(!q||q.price==null)return {symbol:opts.symbol||(q&&q.symbol)||'',provider:(q&&q.provider)||'none',
+    status:'UNAVAILABLE',timestamp:0,serverTime:now,latencyMs:Infinity,signalAllowed:false,
+    reason:'NO TRADE — FEED UNAVAILABLE',bid:null,ask:null,spread:null,decimals:decimalsForSymbol(opts.symbol||'')};
+  const nq=normalizeQuote(q,opts.symbol);
+  const ts=q.timestamp||now,latencyMs=Math.max(0,now-ts);
+  let status=q.status==='REAL-TIME'?'LIVE':(q.status||'DELAYED');
+  if(status==='LIVE'&&latencyMs>threshold)status='STALE';
+  // Server FeedStatus is authoritative: MARKET CLOSED / signalAllowed=false
+  // must never be upgraded back to signal-allowed by client reclassification.
+  const closed=q.marketOpen===false||/CLOSED/i.test(String(q.statusLabel||q.status||''));
+  if(closed&&status==='LIVE')status='MARKET CLOSED';
+  const signalAllowed=status==='LIVE'&&!closed&&q.signalAllowed!==false;
+  return {symbol:nq.symbol,provider:q.provider||'unknown',status,timestamp:ts,serverTime:now,
+    latencyMs,signalAllowed,reason:signalAllowed?null:(closed?'NO TRADE — MARKET CLOSED':'NO TRADE — '+status+' DATA'),
+    bid:nq.bid,ask:nq.ask,spread:nq.spread,decimals:nq.decimals};
+}
+/* Session / volatility context (UTC). Warnings only; never fabricates data. */
+function sessionInfo(now=new Date(),symbol=''){
+  const h=now.getUTCHours(),warnings=[];
+  const crypto=/\/(USDT|USDC)$/.test(symbol);
+  const fxOpen=crypto||!(now.getUTCDay()===6||(now.getUTCDay()===0&&h<21)||(now.getUTCDay()===5&&h>=21));
+  if(!fxOpen)warnings.push('Weekend / FX market closed — quotes may be stale');
+  if(!crypto&&h>=21&&h<23)warnings.push('Daily rollover window — spreads often widen');
+  if(!crypto&&h>=0&&h<6)warnings.push('Asian session — lower volatility for EUR/GBP pairs');
+  return {utcHour:h,fxOpen,warnings,
+    session:(!crypto&&h>=12&&h<17)?'London/New York overlap':(!crypto&&h>=7&&h<12)?'London':(!crypto&&h<7)?'Asian':crypto?'24/7 crypto':'New York'};
+}
+/* ---------- wave candidate validation (alternation/overlap/degree/invalidation) ---------- */
+function pivotOverlapRatio(a,b){
+  if(!a||!b||!a.length||!b.length)return 0;
+  const times=new Set(a.map(p=>p.t));const shared=b.filter(p=>times.has(p.t)).length;
+  return shared/Math.max(a.length,b.length);
+}
+function validateWaveCandidate(cand,price){
+  const violations=[],rules=[...(cand.rules||[])];
+  const ps=cand.pivots||[];
+  // alternation of pivot types and leg directions
+  for(let i=1;i<ps.length;i++){
+    if(ps[i].type===ps[i-1].type)violations.push('Pivot alternation broken at index '+i);
+    if(i>1&&Math.sign(ps[i].p-ps[i-1].p)===Math.sign(ps[i-1].p-ps[i-2].p))
+      violations.push('Leg direction alternation broken at index '+i);
+  }
+  // degree hierarchy: legs of one degree should be same order of magnitude;
+  // a leg >4.236x the median leg signals mixed degrees.
+  const lens=[];for(let i=1;i<ps.length;i++)lens.push(Math.abs(ps[i].p-ps[i-1].p));
+  if(lens.length>=3){const sorted=[...lens].sort((x,y)=>x-y);
+    const med=sorted[Math.floor(sorted.length/2)]||0;
+    if(med>0&&Math.max(...lens)>4.236*med)violations.push('Degree hierarchy: a leg exceeds 4.236× median leg (mixed degrees)');
+    if(med>0&&Math.min(...lens)<0.05*med)violations.push('Degree hierarchy: a leg is <5% of median leg (noise pivot)');}
+  for(const r of rules)if(!r.pass&&!/overlap/i.test(r.name))violations.push(r.name);
+  const overlapRule=rules.find(r=>/overlap/i.test(r.name));
+  const isDiagonal=/diagonal/i.test(cand.kind+' '+cand.name);
+  if(overlapRule&&!overlapRule.pass&&!isDiagonal)violations.push(overlapRule.name);
+  let invalidation=cand.invalidation??null;
+  if(invalidation==null&&ps.length){
+    invalidation=cand.direction>0?Math.min(...ps.map(p=>p.p)):
+      cand.direction<0?Math.max(...ps.map(p=>p.p)):ps[0].p;}
+  const invalidated=price!=null&&invalidation!=null&&cand.complete!==true&&
+    ((cand.direction>0&&price<invalidation&&cand.kind!=='correction')||
+     (cand.direction<0&&price>invalidation&&cand.kind!=='correction'));
+  if(invalidated)violations.push('Price beyond invalidation '+fmt(invalidation));
+  const valid=violations.length===0&&cand.valid!==false;
+  const evidenceScore=clamp((cand.evidence?cand.evidence.length:0)/4,0,1);
+  const confidence=valid?clamp(0.55+0.45*evidenceScore-(isDiagonal?0.1:0),0,0.95)
+    :clamp(0.3-0.1*violations.length,0,0.3);
+  return {...cand,rules,violations,valid,invalidated,invalidation,confidence:+confidence.toFixed(2),
+    status:valid?'Confirmed structure':(invalidated?'Invalidated':'Unconfirmed / Invalidated'),
+    renderable:valid};
+}
+/* ---------- weighted MTF matrix with HTF gating + conflict ---------- */
+const MTF_WEIGHTS={'1M':3,'1W':3,'1D':4,'4H':4,'1H':2,'30M':1.5,'15M':1,'5M':1};
+function mtfMatrix(rows,direction){
+  const list=(rows||[]).filter(r=>r&&r.tf);
+  if(!list.length)return {rows:[],weightedBias:0,alignment:0,conflict:0,htfGatePass:true,state:'MIXED',available:false};
+  let wSum=0,weighted=0,agreeW=0,opposeW=0;
+  const dirSign=direction==='BUY'?1:direction==='SELL'?-1:0;
+  const out=list.map(r=>{const weight=MTF_WEIGHTS[r.tf]??1;const b=clamp(r.bias||0,-1,1);
+    wSum+=weight;weighted+=weight*b;
+    if(dirSign&&Math.sign(b)===dirSign&&Math.abs(b)>0.2)agreeW+=weight;
+    if(dirSign&&Math.sign(b)===-dirSign&&Math.abs(b)>0.2)opposeW+=weight;
+    return {tf:r.tf,weight,bias:+b.toFixed(2),
+      direction:b>0.2?'Bullish':b<-0.2?'Bearish':'Neutral',
+      score:r.score??null,verdict:r.verdict||'NO TRADE'};});
+  const weightedBias=wSum?weighted/wSum:0;
+  const alignment=dirSign&&wSum?agreeW/wSum:Math.abs(weightedBias);
+  const conflict=dirSign&&wSum?opposeW/wSum:0;
+  const htf=list.filter(r=>r.tf==='1D'||r.tf==='4H');
+  const htfBias=htf.length?htf.reduce((s,r)=>s+clamp(r.bias||0,-1,1),0)/htf.length:0;
+  const htfGatePass=!dirSign||htf.length===0||Math.sign(htfBias)===0||Math.sign(htfBias)===dirSign;
+  const state=(conflict>=0.35||!htfGatePass)?'CONFLICTING':(alignment>=0.6?'ALIGNED':'MIXED');
+  return {rows:out,weightedBias:+weightedBias.toFixed(3),alignment:+alignment.toFixed(3),
+    conflict:+conflict.toFixed(3),htfBias:+htfBias.toFixed(3),htfGatePass,state,available:true};
+}
+/* ---------- dynamic SL/TP from ATR + structure/liquidity/OB/Fib ---------- */
+function dynamicLevels({direction,entry,atr:a,pa,smc:sm,fib,correction,impulse}){
+  const sign=direction==='BUY'?1:-1;
+  const invalidation=correction&&correction.confirmed?correction.invalidation:
+    (sign>0?pa.lastLow:pa.lastHigh);
+  let sl;
+  if(invalidation!=null&&sign*(entry-invalidation)>0.35*a)
+    sl=invalidation-sign*0.25*a;               // beyond invalidation pivot + buffer
+  else sl=entry-sign*1.2*a;                    // ATR fallback, labeled in basis
+  if(sign*(entry-sl)<0.6*a)sl=entry-sign*0.6*a; // minimum noise buffer
+  const risk=Math.abs(entry-sl);
+  // candidate target levels from real structure only
+  const cands=[];
+  const push=(price,source)=>{if(price!=null&&isFinite(price)&&sign*(price-entry)>0.3*a)
+    cands.push({price,source});};
+  (pa.sr||[]).forEach(s=>push(s.level,s.kind));
+  (sm.items||[]).forEach(i=>{if(i.valid){push(i.range[0],i.kind);push(i.range[1],i.kind);}});
+  (fib.levels||[]).filter(l=>l.ratio>=1).forEach(l=>push(l.price,'Fib '+(l.ratio*100).toFixed(1)+'%'));
+  push(sign>0?pa.lastHigh:pa.lastLow,'Swing '+(sign>0?'high':'low')+' liquidity');
+  cands.sort((x,y)=>sign*(x.price-y.price));
+  const basis=[];const tp=[];const minDist=[0.8,1.6,2.6];
+  for(let k=0;k<3;k++){
+    const floor=entry+sign*Math.max(minDist[k]*a,(k?Math.abs(tp[k-1]-entry)+0.5*a:0));
+    // nearest structural level at/after the ATR floor; sit just before opposing liquidity
+    const hit=cands.find(c=>sign*(c.price-floor)>=0&&!tp.some(t=>Math.abs(t-c.price)<0.2*a));
+    if(hit){tp.push(hit.price-sign*0.05*a);basis.push('TP'+(k+1)+' before '+hit.source+' @ '+fmt(hit.price));}
+    else{tp.push(floor);basis.push('TP'+(k+1)+' ATR extension ('+minDist[k]+'×ATR, no nearer structure)');}
+  }
+  return {sl,tp,risk,rr:risk>0?+(Math.abs(tp[1]-entry)/risk).toFixed(2):0,
+    invalidation:sl,basis:['SL beyond '+(invalidation!=null?'invalidation pivot '+fmt(invalidation):'ATR buffer'),...basis]};
+}
+function verificationGate(bt){
+  const full=bt&&bt.results&&bt.results['Full engine'];
+  if(!full)return {verified:false,reasons:['No backtest run for this symbol/timeframe']};
+  const o=full.oos,reasons=[];
+  if(!o||o.trades<20)reasons.push('Out-of-sample trades '+(o?o.trades:0)+' < 20 (sample too small)');
+  if(o&&o.expectancy!=null&&o.expectancy<=0)reasons.push('Out-of-sample expectancy ≤ 0');
+  if(o&&o.pf!=null&&o.pf<=1)reasons.push('Out-of-sample profit factor ≤ 1');
+  if(bt.nonRepainting&&!bt.nonRepainting.pass)reasons.push('Non-repainting audit failed');
+  return {verified:reasons.length===0,reasons,oos:o||null};
+}
+
+/* Scalping volatility floors (% of price) per timeframe. A single 0.02%
+   floor is unreachable on 1m/3m FX (typical ATR 0.004%/0.015%), so the
+   floor scales with timeframe. User-overridable in Settings. */
+const SCALP_ATR_FLOOR_PCT={'1MIN':0.005,'3M':0.008,'5M':0.012};
+function scalpAtrFloorPct(tf,overrides){
+  const o=overrides&&overrides[tf];
+  if(o!=null&&isFinite(+o)&&+o>=0)return +o;
+  return SCALP_ATR_FLOOR_PCT[tf]!=null?SCALP_ATR_FLOOR_PCT[tf]:0.02;}
+/* Scalping gates. HTF bias 0 is NEUTRAL, not a veto: it neither confirms
+   nor blocks (it is still listed as a missing confirmation in analyze()). */
+function scalpingGates(o={}){
+  const gates=[];
+  const floor=scalpAtrFloorPct(o.tf,o.atrFloors);
+  if(o.spreadPct!=null&&o.spreadPct>0.08)
+    gates.push('Spread too wide for scalping ('+o.spreadPct.toFixed(3)+'%)');
+  if(o.atrPct!=null&&o.atrPct<floor)
+    gates.push('Volatility (ATR '+o.atrPct.toFixed(3)+'%) below '+(o.tf||'')+
+      ' floor '+floor+'% of price');
+  return {gates,atrFloorPct:floor,htfNeutral:!o.htfBias};}
+
+/* Main analysis. opts: {minScore,minRR,htfBias,spreadPct,spreadAtr,maxSpreadPct,
+   mtfRows:[{tf,bias,score,verdict}], dataStatus, feed, now, tfMs, symbol,
+   newsPause, dailyLossBlocked, closedCandlesOnly}
+   Closed-candle gating is enforced HERE: if tfMs+now given, a forming final
+   candle is dropped inside the engine, so mutating it cannot repaint signals. */
+function analyze(inputCandles,opts={}){
+  const minScore=opts.minScore??70,minRR=opts.minRR??2;
+  let candles=inputCandles;
+  let droppedForming=false;
+  if(opts.tfMs&&candles.length>2){
+    const now=opts.now??Date.now(),last=candles[candles.length-1];
+    if(now-last.t<opts.tfMs){candles=candles.slice(0,-1);droppedForming=true;}
+  }
+  const price=candles[candles.length-1].c;
+  const a=atr(candles);
+  const ps=significantPivots(candles);
+  const pa=priceAction(candles,ps);
+  const sm=smc(candles,ps);
+  const fib=fibonacci(ps,price);
+  let impulse=null,alternative=null;
+  for(let end=ps.length;end>=6&&!impulse;end--){
+    const p=ps.slice(end-6,end),v=validateImpulse(p);
+    if(v.valid)impulse={pivots:p,...v,kind:'Impulse'};
+    else if(v.diagonalCandidate){const d=diagonalType(p);
+      if(d)impulse={pivots:p,...v,kind:d.kind,diagonal:d};}
+    else if(!alternative&&v.alternating)alternative={pivots:p,...v,kind:'Invalidated impulse candidate'};
+  }
+  if(!alternative&&ps.length>=7){
+    const p=ps.slice(-7,-1);const v=validateImpulse(p);
+    alternative={pivots:p,...v,kind:v.valid?'Alternative impulse':'Alternative (rule-violating, rejected)'};}
+  const correction=classifyCorrection(ps,price);
+  /* --- WaveCandidates with strict validation + layer separation --- */
+  const candidates=[];
+  if(impulse)candidates.push(validateWaveCandidate({kind:/diagonal/i.test(impulse.kind)?'diagonal':'impulse',
+    name:impulse.kind,direction:impulse.dir,pivots:impulse.pivots,labels:['0','1','2','3','4','5'],
+    rules:impulse.rules,valid:impulse.valid||!!impulse.diagonal,evidence:impulse.diagonal?[impulse.diagonal.note]:['Cardinal rules pass'],
+    layer:'primary'},price));
+  if(correction.confirmed){
+    const corrDir=correction.pivots&&correction.pivots.length>1
+      ?Math.sign(correction.pivots[1].p-correction.pivots[0].p):0;
+    candidates.push(validateWaveCandidate({kind:'correction',name:correction.name,
+      direction:corrDir,pivots:correction.pivots||[],
+      labels:(correction.waves||'A-B-C').split('-').length===5?['','A','B','C','D','E']:['','A','B','C'],
+      rules:[],valid:true,complete:correction.complete,evidence:correction.evidence,
+      invalidation:correction.invalidation,
+      layer:impulse?'alternative':'primary'},price));
+  }
+  if(alternative)candidates.push(validateWaveCandidate({kind:'impulse',name:alternative.kind,
+    direction:alternative.dir,pivots:alternative.pivots,labels:['0','1','2','3','4','5'],
+    rules:alternative.rules,valid:alternative.valid,evidence:[],layer:'alternative'},price));
+  // Suppress contradictory overlays: any non-primary candidate sharing >=50%
+  // of pivots with the primary is not renderable (impulse+ABC on same pivots).
+  const primary=candidates.find(c=>c.layer==='primary'&&c.valid)||candidates.find(c=>c.valid)||null;
+  for(const c of candidates){
+    if(primary&&c!==primary&&pivotOverlapRatio(primary.pivots,c.pivots)>=0.5){
+      c.layer='suppressed';c.renderable=false;
+      c.violations=[...(c.violations||[]),'Suppressed: shares pivots with primary count (contradictory overlay)'];
+      c.status='Unconfirmed / Invalidated';
+    }
+    if(!c.valid){c.renderable=false;if(c.layer==='primary')c.layer='suppressed';}
+  }
+  const renderableCandidates=candidates.filter(c=>c.renderable);
+  const validImpulse=impulse&&primary&&primary.kind!=='correction'?impulse:null;
+  // Direction bias (only from validated primary structure)
+  let bias=0;const why=[];
+  if(validImpulse){bias+=validImpulse.dir;why.push(`${validImpulse.kind} count valid (${validImpulse.dir>0?'bullish':'bearish'})`);}
+  if(pa.structure.startsWith('Bullish')){bias+=0.7;why.push('Price action bullish structure');}
+  if(pa.structure.startsWith('Bearish')){bias-=0.7;why.push('Price action bearish structure');}
+  if(pa.bos){bias+=pa.bos.startsWith('Bullish')?0.6:-0.6;why.push(pa.bos);}
+  if(opts.htfBias){bias+=opts.htfBias*0.8;why.push('Higher-timeframe bias '+(opts.htfBias>0?'bullish':'bearish'));}
+  const direction=bias>0.4?'BUY':bias<-0.4?'SELL':null;
+  const dirSign=direction==='BUY'?1:direction==='SELL'?-1:0;
+  /* --- MTF matrix: weighted, HTF-gated, conflict-penalized --- */
+  const mtf=mtfMatrix(opts.mtfRows||[],direction);
+  /* --- Transparent sub-metrics (sum = score, capped under conflict) --- */
+  const nearFib=fib.levels.filter(l=>Math.abs(l.price-price)<=0.35*a);
+  const smcAligned=sm.items.some(x=>x.valid&&direction&&
+    ((direction==='BUY'&&/Bullish|Sell-side/.test(x.kind))||(direction==='SELL'&&/Bearish|Buy-side/.test(x.kind))));
+  const structureOk=!!primary&&primary.valid&&(!direction||primary.direction===0||primary.direction===dirSign||primary.kind==='correction');
+  const atrDist=a>0&&pa.lastHigh!=null&&pa.lastLow!=null
+    ?clamp(1-Math.min(Math.abs(price-pa.lastHigh),Math.abs(price-pa.lastLow))/(3*a),0,1):0.5;
+  const spreadPct=opts.spreadPct??null;
+  const maxSpreadPct=opts.maxSpreadPct??0.15;
+  const spreadPenalty=spreadPct==null?5:clamp(spreadPct/maxSpreadPct*10,0,10);
+  const subMetrics={
+    structureValidity:structureOk?Math.round(30*(primary?primary.confidence:0.5)/0.95):0,
+    mtfAlignment:mtf.available?Math.round(20*mtf.alignment):(opts.htfBias&&direction&&opts.htfBias===dirSign?12:(!opts.htfBias&&direction?6:0)), // HTF neutral = half credit, not a veto
+    liquidityBosChoch:((pa.bos||pa.choch)?12:0)+(smcAligned?8:0),
+    fibonacciConfluence:nearFib.length>=2?10:nearFib.length===1?5:0,
+    atrDistance:Math.round(10*atrDist),
+    spreadQuality:Math.round(10-spreadPenalty),
+  };
+  let score=clamp(Object.values(subMetrics).reduce((s,v)=>s+v,0),0,100);
+  const present=[],missing=[];
+  const note=(ok,label)=>{(ok?present:missing).push(label);};
+  note(structureOk,'Valid Elliott structure aligned with direction');
+  note(correction.confirmed&&correction.complete,'Corrective pattern confirmed & complete ('+correction.name+')');
+  note(nearFib.length>=2,'Fibonacci confluence (≥2 levels within 0.35 ATR)');
+  note(!!pa.bos||!!pa.choch,'Price-action confirmation (BOS/CHoCH)');
+  note(smcAligned,'SMC confirmation (FVG / order block / sweep)');
+  note(mtf.available?mtf.state==='ALIGNED':(!!opts.htfBias&&direction&&opts.htfBias===dirSign),
+    !mtf.available&&!opts.htfBias?'Higher-timeframe alignment (HTF neutral — not confirmed, not a veto)':'Higher-timeframe alignment');
+  // Conflict cap: an 85 with most TFs opposed is impossible by construction.
+  let scoreCap=100;
+  if(mtf.available&&mtf.state==='CONFLICTING')scoreCap=49;
+  else if(mtf.available&&mtf.state==='MIXED')scoreCap=79; // MIXED can still signal (>=70) but never look excellent; CONFLICTING stays 49
+  if(score>scoreCap){missing.push('Score capped at '+scoreCap+' — MTF '+mtf.state.toLowerCase()+
+    ' (conflict '+(mtf.conflict*100).toFixed(0)+'%)');score=scoreCap;}
+  /* --- Dynamic levels; never on invalid/broken structure --- */
+  let signal=null;const swingLow=pa.lastLow,swingHigh=pa.lastHigh;
+  const session=sessionInfo(new Date(opts.now??Date.now()),opts.symbol||'');
+  const volatilityWarnings=[...session.warnings];
+  if(a>0&&price>0&&a/price>0.03)volatilityWarnings.push('Extreme volatility: ATR > 3% of price');
+  const atrFloorPct=opts.atrFloorPct!=null?opts.atrFloorPct:0.02;
+  if(a>0&&price>0&&a/price*100<atrFloorPct)volatilityWarnings.push('Very low volatility: ATR < '+atrFloorPct+'% of price');
+  if(direction&&score>=minScore&&a>0&&primary&&primary.valid){
+    const lv=dynamicLevels({direction,entry:price,atr:a,pa,smc:sm,fib,correction,impulse:validImpulse});
+    const spreadOk=spreadPct==null||spreadPct<=maxSpreadPct;
+    if(lv.risk>0&&lv.rr>=minRR&&spreadOk){
+      signal={direction,entry:price,zone:[price-0.25*a,price+0.25*a],sl:lv.sl,tp:lv.tp,
+        rr:lv.rr,invalidation:lv.invalidation,levelBasis:lv.basis,
+        time:new Date(opts.now??Date.now()).toISOString()};
+    }else{
+      if(lv.rr<minRR)missing.push('Risk/reward to TP2 '+lv.rr+' < minimum '+minRR+' (structure-based levels)');
+      if(!spreadOk)missing.push('Spread '+spreadPct.toFixed(3)+'% exceeds max '+maxSpreadPct+'%');
+    }
+  }else if(direction&&score>=minScore&&(!primary||!primary.valid)){
+    missing.push('No valid wave structure — TP ladder not drawn on broken count');
+  }
+  /* --- Hard blocks --- */
+  const feed=opts.feed||(opts.dataStatus?classifyFeed({symbol:opts.symbol,provider:opts.provider||'feed',
+    status:opts.dataStatus,price,timestamp:opts.feedTimestamp??(opts.now??Date.now())},
+    {now:opts.now,staleMs:opts.staleMs,symbol:opts.symbol}):null);
+  let blockReason=null;
+  if(feed&&!feed.signalAllowed)blockReason=feed.reason;
+  else if(mtf.available&&mtf.state==='CONFLICTING')blockReason='CONFLICTING / NO TRADE';
+  else if(opts.newsPause)blockReason='NO TRADE — HIGH-IMPACT NEWS PAUSE';
+  else if(opts.dailyLossBlocked)blockReason='NO TRADE — DAILY LOSS LIMIT REACHED';
+  else if(spreadPct!=null&&spreadPct>maxSpreadPct)blockReason='NO TRADE — SPREAD TOO WIDE';
+  if(blockReason){if(signal)signal=null;missing.push(blockReason);}
+  const verdict=signal?signal.direction:(blockReason||'NO TRADE – WAIT FOR CONFIRMATION');
+  const checks=[
+    {name:'Cardinal Elliott rules satisfied',pass:!!validImpulse},
+    {name:'Pattern structurally valid',pass:!!primary&&primary.valid},
+    {name:'No contradictory overlay rendered',pass:renderableCandidates.every((c,i,arr)=>arr.every((d,j)=>i===j||pivotOverlapRatio(c.pivots,d.pivots)<0.5))},
+    {name:'Fibonacci consistent',pass:nearFib.length>=1},
+    {name:'Price action supports scenario',pass:!!pa.bos||!!pa.choch||pa.patterns.length>0},
+    {name:'SMC confirmation present',pass:smcAligned},
+    {name:'Timeframes aligned (weighted, HTF-gated)',pass:mtf.available?mtf.state==='ALIGNED'&&mtf.htfGatePass:(!!opts.htfBias&&!!direction&&opts.htfBias===dirSign)},
+    {name:'Levels from real market data',pass:true},
+    {name:'Closed candles only (forming candle excluded)',pass:true},
+    {name:'Feed fresh enough for signals',pass:!feed||feed.signalAllowed},
+    {name:'Invalidation defined',pass:!!signal||swingLow!=null||swingHigh!=null},
+  ];
+  return {price,atr:a,pivots:ps,impulse:validImpulse,alternative,correction,pa,smc:sm,fib,
+    candidates,primaryCandidate:primary,renderableCandidates,
+    bias:+bias.toFixed(2),why,direction,score,scoreCap,subMetrics,mtf,feed,session,
+    volatilityWarnings,present,missing,signal,verdict,checks,
+    confirmedAnalysis:!!primary&&primary.valid,blockReason,
+    closedCandlesOnly:true,droppedFormingCandle:droppedForming,
+    candlesUsed:candles.length,lastClosedAt:candles[candles.length-1].t};
+}
+
+
+/* Non-repainting audit: signal/verdict at bar i must be identical when
+   (a) recomputed, (b) the forming candle after i is mutated wildly. */
+function auditNonRepainting(candles,opts={}){
+  const tfMs=opts.tfMs||3600000;let checked=0,failures=0;
+  for(let i=Math.max(130,candles.length-400);i<candles.length-2;i+=37){
+    const slice=candles.slice(0,i+1);
+    const now=candles[i].t+tfMs; // bar i closed
+    const r1=analyze(slice,{minScore:opts.minScore??70,tfMs,now,dataStatus:'LIVE'});
+    const mutated=[...slice,{t:candles[i].t+tfMs,o:1,h:1e9,l:1e-9,c:1e9,v:0}];
+    const r2=analyze(mutated,{minScore:opts.minScore??70,tfMs,now:now+tfMs/2,dataStatus:'LIVE'});
+    checked++;
+    if(r1.verdict!==r2.verdict||r1.score!==r2.score||
+       JSON.stringify(r1.signal)!==JSON.stringify(r2.signal))failures++;
+  }
+  return {checked,failures,pass:failures===0,
+    note:'Forming-candle mutation must not change verdict/score/signal (closed-candle gating).'};
+}
+
+/* Walk-forward backtest by methodology. Signal at bar i uses candles[0..i] only. */
+function backtest(candles,opts={}){
+  const fee=(opts.feePct??0.05)/100,slip=(opts.slipPct??0.02)/100;
+  const spreadPrice=opts.spreadPrice??0;           // absolute price spread cost per round trip side
+  const swapPerNightR=opts.swapPerNightR??0;       // swap cost in R per night held
+  const tfMs=opts.tfMs||3600000;
+  const allVariants={
+    'Elliott alone':{minScore:25},'Elliott + Fibonacci':{minScore:40},
+    'Elliott + Price Action':{minScore:40},'Elliott + SMC':{minScore:40},
+    'Full engine':{minScore:opts.minScore??70}};
+  const wanted=Array.isArray(opts.variants)&&opts.variants.length?opts.variants:null;
+  const variants=wanted?Object.fromEntries(Object.entries(allVariants)
+    .filter(([k])=>wanted.includes(k))):allVariants;
+  const minRR=opts.minRR??2,atrFloorPct=opts.atrFloorPct??null;
+  const results={};
+  const start=Math.max(120,Math.floor(candles.length*0.35));
+  const split=Math.floor(candles.length*0.7);
+  for(const [name,cfg] of Object.entries(variants)){
+    const trades=[];let i=start;
+    while(i<candles.length-5){
+      const slice=candles.slice(0,i+1);
+      let r;try{r=analyze(slice,{minScore:cfg.minScore,minRR,atrFloorPct:atrFloorPct??undefined});}catch(e){i+=5;continue;}
+      // methodology gating approximations via present-confirmations
+      const has=frag=>r.present.some(p=>p.includes(frag));
+      let ok=!!r.signal;
+      // ATR floor is a hard gate in backtest (scalping): dead-volatility bars take no trades.
+      if(ok&&atrFloorPct!=null&&r.price>0&&r.atr/r.price*100<atrFloorPct)ok=false;
+      if(name==='Elliott + Fibonacci')ok=ok&&has('Fibonacci');
+      if(name==='Elliott + Price Action')ok=ok&&has('Price-action');
+      if(name==='Elliott + SMC')ok=ok&&has('SMC');
+      if(!ok){i+=3;continue;}
+      const s=r.signal;
+      // Entry at NEXT candle open (signal known only at close of bar i): no look-ahead.
+      const nextOpen=candles[i+1].o;
+      const entry=nextOpen*(1+(s.direction==='BUY'?slip:-slip))+(s.direction==='BUY'?spreadPrice/2:-spreadPrice/2);
+      const risk=Math.abs(entry-s.sl);let outcome=null,exitI=null;
+      for(let j=i+1;j<Math.min(candles.length,i+200);j++){
+        const c=candles[j];
+        const tpR=risk>0?Math.abs(s.tp[1]-entry)/risk:2; // actual R to TP2, not assumed 2R
+        if(s.direction==='BUY'){if(c.l<=s.sl){outcome=-1;exitI=j;break;}if(c.h>=s.tp[1]){outcome=tpR;exitI=j;break;}}
+        else{if(c.h>=s.sl){outcome=-1;exitI=j;break;}if(c.l<=s.tp[1]){outcome=tpR;exitI=j;break;}}
+      }
+      if(outcome===null){i+=10;continue;}
+      const nights=Math.max(0,Math.ceil((candles[exitI].t-candles[i].t)/86400000));
+      const grossR=outcome;const costR=risk>0?(2*fee*entry+spreadPrice)/risk:0;
+      const swapR=swapPerNightR*nights;
+      trades.push({i,exitI,dir:s.direction,r:grossR-costR-swapR,nights,pattern:r.correction.name,oos:i>=split});
+      i=exitI+1;
+    }
+    const stats=list=>{
+      if(!list.length)return{trades:0,winRate:null,pf:null,expectancy:null,maxDD:null,avgRR:null};
+      const wins=list.filter(t=>t.r>0),losses=list.filter(t=>t.r<=0);
+      const gp=wins.reduce((s,t)=>s+t.r,0),gl=Math.abs(losses.reduce((s,t)=>s+t.r,0));
+      let peak=0,eq=0,dd=0;for(const t of list){eq+=t.r;peak=Math.max(peak,eq);dd=Math.max(dd,peak-eq);}
+      return{trades:list.length,winRate:+(wins.length/list.length*100).toFixed(1),
+        pf:gl?+(gp/gl).toFixed(2):null,expectancy:+(list.reduce((s,t)=>s+t.r,0)/list.length).toFixed(3),
+        maxDD:+dd.toFixed(2),avgRR:+(list.reduce((s,t)=>s+Math.abs(t.r),0)/list.length).toFixed(2)};
+    };
+    const byPattern={};
+    for(const t of trades){(byPattern[t.pattern]=byPattern[t.pattern]||[]).push(t);}
+    const foldBounds=[start,Math.floor(candles.length*0.55),split,candles.length];
+    const folds=[0,1,2].map(f=>stats(trades.filter(t=>t.i>=foldBounds[f]&&t.i<foldBounds[f+1])));
+    results[name]={train:stats(trades.filter(t=>!t.oos)),oos:stats(trades.filter(t=>t.oos)),
+      all:stats(trades),folds,
+      byPattern:Object.fromEntries(Object.entries(byPattern).map(([k,v])=>[k,stats(v)]))};
+  }
+  const nonRepainting=auditNonRepainting(candles,opts);
+  const out={results,nonRepainting,period:[candles[0]?.t,candles[candles.length-1]?.t],
+    splitTime:candles[split]?.t,candles:candles.length,
+    settings:{minScore:opts.minScore??70,minRR,atrFloorPct,
+      variants:Object.keys(variants)}};out.verification=verificationGate(out);return out;
+}
+
+
+/* ---- Chart data quality + geometry (pure, unit-tested) ----
+   Provider bad ticks (e.g. a former feed EUR/USD 4H high 1.287 / low 0.99 vs
+   price ~1.07, verified live 2026-12-23) must never compress the chart
+   or poison analysis. Invalid OHLC is dropped/repaired; extreme wicks
+   are flagged outlier, raw values preserved (rawH/rawL), wick clamped
+   for scale/analysis with a visible note — real data is never silently
+   rewritten: callers surface dataQuality. */
+function sanitizeCandles(input){
+  const rows=[];let dropped=0;
+  for(const c of (input||[])){
+    if(!c||![c.t,c.o,c.h,c.l,c.c].every(v=>isFinite(+v))||+c.o<=0||+c.c<=0){dropped++;continue;}
+    rows.push({t:+c.t,o:+c.o,h:+c.h,l:+c.l,c:+c.c,v:isFinite(+c.v)?+c.v:0,
+      ...(c.outlier?{outlier:true,rawH:c.rawH,rawL:c.rawL}:{})});
+  }
+  rows.sort((a,b)=>a.t-b.t);
+  const dedup=[];for(const c of rows){
+    if(dedup.length&&dedup[dedup.length-1].t===c.t)dedup[dedup.length-1]=c;else dedup.push(c);}
+  for(const c of dedup){ // impossible OHLC geometry -> repair to body bounds
+    c.h=Math.max(c.h,c.o,c.c);c.l=Math.min(c.l,c.o,c.c);}
+  const ranges=dedup.map(c=>c.h-c.l).filter(r=>r>0).sort((a,b)=>a-b);
+  const med=ranges.length?ranges[Math.floor(ranges.length/2)]:0;
+  let outliers=0;
+  for(const c of dedup)if(c.outlier)outliers++;
+  if(med>0)for(const c of dedup){
+    const bodyHi=Math.max(c.o,c.c),bodyLo=Math.min(c.o,c.c),ref=(c.o+c.c)/2;
+    const cap=Math.max(3*med,ref*0.0025); // wick beyond this is a bad tick (bad-tick wicks ~0.008 vs median range 0.00165 slipped under the old 6x cap and set the scale top)
+    let bad=false;
+    if(c.h-bodyHi>cap){if(c.rawH==null)c.rawH=c.h;c.h=bodyHi+med;bad=true;}
+    if(bodyLo-c.l>cap){if(c.rawL==null)c.rawL=c.l;c.l=bodyLo-med;bad=true;}
+    if(bad&&!c.outlier){c.outlier=true;outliers++;}
+  }
+  return {candles:dedup,dropped,outliers,
+    note:outliers?outliers+' outlier candle wick(s) from provider excluded from scale/analysis (raw values preserved)':null};
+}
+/* Auto-scale from VISIBLE candles only, with padding. Outlier wicks are
+   already clamped by sanitizeCandles, so one bad tick cannot flatten
+   the whole chart. */
+function visibleScale(vis,padFrac=0.07){
+  if(!vis||!vis.length)return null;
+  let hi=-Infinity,lo=Infinity;
+  for(const c of vis){hi=Math.max(hi,c.h);lo=Math.min(lo,c.l);}
+  if(!isFinite(hi)||!isFinite(lo))return null;
+  if(hi===lo){hi*=1.001;lo*=0.999;}
+  const pad=(hi-lo)*padFrac;return {hi:hi+pad,lo:lo-pad};
+}
+/* Default viewport: readable candle width on any screen. A fixed count
+   (old default 120) makes bodies ~1.7px on a phone plot (~310px), which
+   reads as "candles still broken" even with correct data/scale. Target
+   ~8px per candle slot, clamped so desktop still shows useful context. */
+function defaultViewCount(plotW){
+  if(!isFinite(plotW)||plotW<=0)return 80;
+  return Math.max(35,Math.min(140,Math.round(plotW/8)));
+}
+function candleBodyWidth(step){return Math.max(1,Math.min(16,step*0.7));}
+/* Coordinate transforms: price<->y and candle-index<->x round-trip. */
+function makeTransform(g){
+  const {hi,lo,plotH,padR,step,viewStart,startIdx}=g;
+  return {
+    y:p=>8+(hi-p)/(hi-lo)*(plotH-16),
+    priceAt:py=>hi-(py-8)/(plotH-16)*(hi-lo),
+    x:i=>padR+step*((startIdx+i-viewStart)+0.5),
+    xGlobal:gi=>padR+step*(gi-viewStart+0.5),
+    globalIndexAt:px=>Math.floor(viewStart+(px-padR)/step),
+    indexFloatAt:px=>viewStart+(px-padR)/step-0.5};
+}
+/* Pan/zoom math (pure): offset = candles hidden at right (0 = latest). */
+function panOffset(offset,dxPx,step,total){
+  return Math.max(0,Math.min(Math.max(0,total-5),offset+dxPx/Math.max(1,step)));}
+function zoomCount(count,factor){return Math.round(Math.max(15,Math.min(1500,count*factor)));}
+function anchoredZoomOffset({count,offset,total,anchorFrac,factor}){
+  const viewStart=total-offset-count;
+  const anchorIdx=viewStart+anchorFrac*count;
+  const nc=zoomCount(count,factor);
+  const vs=anchorIdx-anchorFrac*nc;
+  return {count:nc,offset:Math.max(0,Math.min(Math.max(0,total-5),total-vs-nc))};}
+function pinchZoom({count,dist0,dist1}){return dist1>10?zoomCount(count,dist0/dist1):count;}
+function priceScaleZoom(scale,dyPx){return Math.max(.12,Math.min(8,scale*Math.exp(dyPx/150)));}
+/* Time-axis labels: thinned to min pixel spacing, formatted by TF,
+   consecutive duplicates removed, clamped inside plot. */
+function timeAxisLabels(vis,xFn,tf,plotW,padR=0){
+  if(!vis||!vis.length)return[];
+  const minSpacing=76;
+  const maxLabels=Math.max(2,Math.floor(plotW/minSpacing));
+  const step=Math.max(1,Math.ceil(vis.length/maxLabels));
+  const out=[];let lastLabel=null,lastX=-Infinity;
+  const fmtT=t=>{const d=new Date(t);
+    if(tf==='1M')return d.toLocaleDateString(undefined,{month:'short',year:'2-digit'});
+    if(tf==='1W'||tf==='1D')return d.toLocaleDateString(undefined,{month:'short',day:'numeric'});
+    if(tf==='4H'||tf==='1H')return d.toLocaleDateString(undefined,{month:'short',day:'numeric'})+' '+
+      d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'});
+    return d.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'});};
+  for(let i=0;i<vis.length;i+=step){
+    const x=xFn(i);if(x<padR+30||x>padR+plotW-30)continue;
+    if(x-lastX<minSpacing)continue;
+    const label=fmtT(vis[i].t);
+    if(label===lastLabel)continue;
+    out.push({x,label,i});lastLabel=label;lastX=x;
+  }
+  return out;
+}
+/* Declutter overlay zones/labels: cap count, merge near-duplicate price
+   bands, keep only zones intersecting the visible price range. */
+function declutterZones(zones,hi,lo,max=6){
+  const inRange=(zones||[]).filter(z=>z&&isFinite(z.high)&&isFinite(z.low)&&z.high>=lo&&z.low<=hi);
+  inRange.sort((a,b)=>(b.high-b.low)-(a.high-a.low));
+  const kept=[];
+  for(const z of inRange){
+    if(kept.some(k=>Math.abs(k.high-z.high)<(hi-lo)*0.01&&Math.abs(k.low-z.low)<(hi-lo)*0.01))continue;
+    kept.push(z);if(kept.length>=max)break;
+  }
+  return kept;
+}
+
+/* Label collision layout: items {x,y,label,above} -> placed boxes never overlapping.
+   Labels sit above highs / below lows, stacking further out when needed. */
+function layoutLabels(items,opts={}){
+  const w=opts.w||22,h=opts.h||18,gap=opts.gap||3;
+  const W=opts.width||Infinity,H=opts.height||Infinity;
+  const maxStack=opts.maxStack==null?2:opts.maxStack; // leader offset capped
+  const placed=[];
+  const sorted=[...items].sort((a,b)=>a.x-b.x);
+  for(const it of sorted){
+    let x=Math.max(2,Math.min(W-w-2,it.x-w/2));
+    const baseY=it.above?it.y-h-6:it.y+6;
+    let y=baseY,guard=0;
+    const collides=()=>placed.some(b=>x<b.x+b.w+gap&&x+w+gap>b.x&&y<b.y+b.h+gap&&y+h+gap>b.y);
+    while(collides()&&guard<maxStack){guard++;y=baseY+(it.above?-1:1)*guard*(h+gap);}
+    if(collides()){ // shift horizontally rather than drifting far from pivot
+      for(const dx of [w+gap,-(w+gap),2*(w+gap),-2*(w+gap)]){
+        const nx=Math.max(2,Math.min(W-w-2,x+dx));
+        const hit=placed.some(b=>nx<b.x+b.w+gap&&nx+w+gap>b.x&&y<b.y+b.h+gap&&y+h+gap>b.y);
+        if(!hit){x=nx;break;}}}
+    y=Math.max(2,Math.min(H-h-2,y));
+    const box={...it,x,y,w,h,cx:x+w/2,cy:y+h/2,anchorX:it.x,anchorY:it.y};
+    placed.push(box);
+  }
+  return placed;
+}
+/* Lot size calculator. Pip values are standard approximations, labeled as such. */
+function pipSizeOf(sym){sym=String(sym||'').toUpperCase();
+  if(sym.endsWith('/JPY')||sym.endsWith('JPY'))return 0.01;
+  if(sym.startsWith('XAU'))return 0.1;if(sym.startsWith('XAG'))return 0.01;
+  if(/\/(USDT|USDC)$/.test(sym))return null;
+  if(/^[A-Z]{3}\/[A-Z]{3}$/.test(sym))return 0.0001;return null;}
+function lotSize({balance,riskPct,entry,sl,symbol,price}){
+  balance=+balance;riskPct=+riskPct;entry=+entry;sl=+sl;
+  if(!(balance>0&&riskPct>0&&entry>0&&sl>0&&entry!==sl))return null;
+  const riskAmount=balance*riskPct/100;
+  const dist=Math.abs(entry-sl);const sym=String(symbol||'').toUpperCase();
+  const pip=pipSizeOf(sym);let pipValuePerLot,note;
+  if(sym.startsWith('XAU')){pipValuePerLot=10;note='Gold: 100 oz/lot, $10 per 0.10 move (approx, broker-dependent).';}
+  else if(sym.startsWith('XAG')){pipValuePerLot=50;note='Silver: 5000 oz/lot, $50 per 0.01 move (approx).';}
+  else if(sym.endsWith('/JPY')){const px=price||entry;pipValuePerLot=1000/px;note='JPY pair: 100,000 units/lot, pip value converted at current price (approx).';}
+  else if(pip){pipValuePerLot=10;note='FX: 100,000 units/lot, ~$10/pip for USD-quoted (approx; cross pairs vary).';}
+  else{pipValuePerLot=null;note='Crypto/index: sized in units, 1 unit = 1 coin/contract (check broker contract size).';}
+  let lots,units;
+  if(pip&&pipValuePerLot){const pips=dist/pip;lots=riskAmount/(pips*pipValuePerLot);units=lots*100000;}
+  else{units=riskAmount/dist;lots=units;}
+  return {riskAmount:+riskAmount.toFixed(2),distance:dist,pips:pip?+(dist/pip).toFixed(1):null,
+    pipValuePerLot:pipValuePerLot?+pipValuePerLot.toFixed(2):null,
+    lots:+lots.toFixed(2),units:+units.toFixed(2),note};
+}
+
+/* ---- Performance utilities (pure, unit-tested) ---- */
+/* Bounded TTL cache with stale-while-revalidate semantics: get() returns
+   {value,ageMs,fresh} or null; LRU eviction caps memory. */
+function makeTtlCache(maxEntries){
+  const map=new Map();const cap=Math.max(1,maxEntries||24);
+  return {
+    get(key,now){const e=map.get(key);if(!e)return null;
+      map.delete(key);map.set(key,e); // LRU touch
+      const ageMs=(now==null?Date.now():now)-e.at;
+      return {value:e.value,ageMs,fresh:ageMs<=e.ttlMs};},
+    set(key,value,ttlMs,now){if(map.has(key))map.delete(key);
+      map.set(key,{value,at:now==null?Date.now():now,ttlMs:ttlMs||60000});
+      while(map.size>cap)map.delete(map.keys().next().value);},
+    has(key){return map.has(key);},
+    delete(key){map.delete(key);},
+    clear(){map.clear();},
+    get size(){return map.size;}
+  };
+}
+/* Merge two candle series by timestamp (newer series wins on overlap),
+   sorted ascending. Used for progressive history backfill + SWR refresh
+   without losing live-appended candles. */
+function mergeCandles(base,extra){
+  const byT=new Map();
+  for(const c of (base||[]))if(c&&isFinite(c.t))byT.set(c.t,c);
+  for(const c of (extra||[]))if(c&&isFinite(c.t))byT.set(c.t,c);
+  return [...byT.values()].sort((a,b)=>a.t-b.t);
+}
+/* Trim float precision for wire payloads (keeps volume for volume methods). */
+function trimCandle(c){
+  const r=v=>v==null||!isFinite(v)?v:Math.round(v*1e8)/1e8;
+  const out={t:c.t,o:r(c.o),h:r(c.h),l:r(c.l),c:r(c.c),v:c.v?Math.round(c.v*100)/100:0};
+  if(c.outlier){out.outlier=true;if(c.rawH!=null)out.rawH=r(c.rawH);if(c.rawL!=null)out.rawL=r(c.rawL);}
+  return out;
+}
+
+/* ---------- signal staleness / validity ----------
+   A signal is tradeable only while ALL of these hold: it is inside its
+   validity window, it is not older than the staleness threshold, the live
+   price is still within tolerance of the entry (and has not run past the
+   entry zone in the trade direction), and price has not crossed the
+   invalidation point. Anything else is labelled, never shown as active:
+   STALE (too old to trust), ENTRY MISSED (price left), EXPIRED (window
+   over), INVALIDATED (invalidation crossed). */
+const SIGNAL_VALIDITY_MS={'1MIN':5*60000,'3M':5*60000,'5M':5*60000,
+  '15M':30*60000,'30M':30*60000,'1H':2*3600000,'4H':12*3600000,
+  '1D':3*86400000,'1W':7*86400000,'1M':30*86400000};
+function signalValidityMs(tf,overrides){
+  const o=overrides&&overrides[tf];
+  if(o!=null&&isFinite(+o)&&+o>0)return +o;
+  return SIGNAL_VALIDITY_MS[tf]!=null?SIGNAL_VALIDITY_MS[tf]:3600000;}
+function isScalpTf(tf){return tf==='1MIN'||tf==='3M'||tf==='5M';}
+function signalTolerancePct(tf,opts={}){
+  const v=isScalpTf(tf)?opts.scalpTolerancePct:opts.tolerancePct;
+  if(v!=null&&isFinite(+v)&&+v>0)return +v;
+  return isScalpTf(tf)?0.10:0.25;}
+/* sig: {direction,entry,zone,sl,invalidation,generated_at|createdAt|time}
+   opts: {now,currentPrice,tf,tolerancePct,scalpTolerancePct,staleSec,
+          validityMs,validityOverrides} */
+function signalValidity(sig,opts={}){
+  const now=opts.now??Date.now();
+  const tf=opts.tf||sig.tf||'4H';
+  const genRaw=sig.generated_at??sig.createdAt??sig.time??null;
+  const generatedAt=genRaw==null?null:(typeof genRaw==='number'?genRaw:Date.parse(genRaw));
+  const ageMs=generatedAt!=null&&isFinite(generatedAt)?Math.max(0,now-generatedAt):null;
+  const validityMs=opts.validityMs!=null&&+opts.validityMs>0?+opts.validityMs
+    :signalValidityMs(tf,opts.validityOverrides);
+  const expiresAt=generatedAt!=null&&isFinite(generatedAt)?generatedAt+validityMs:null;
+  const staleSec=opts.staleSec!=null&&+opts.staleSec>0?+opts.staleSec:90;
+  const tolerancePct=signalTolerancePct(tf,opts);
+  const cur=opts.currentPrice!=null&&isFinite(+opts.currentPrice)?+opts.currentPrice:null;
+  const entry=+sig.entry;
+  const driftPct=cur!=null&&entry>0?Math.abs(cur-entry)/entry*100:null;
+  const signedDriftPct=cur!=null&&entry>0?(cur-entry)/entry*100:null;
+  const zone=Array.isArray(sig.zone)&&sig.zone.length===2?sig.zone:null;
+  const dir=sig.direction==='SELL'?-1:1;
+  // Price ran past the far edge of the entry zone in the trade direction:
+  // the entry no longer exists at the quoted price.
+  const passedEntry=cur!=null&&(zone
+    ?(dir>0?cur>Math.max(zone[0],zone[1]):cur<Math.min(zone[0],zone[1]))
+    :(dir>0?cur>entry*(1+tolerancePct/100):cur<entry*(1-tolerancePct/100)));
+  const inv=sig.invalidation!=null?+sig.invalidation:(sig.sl!=null?+sig.sl:null);
+  const invalidated=cur!=null&&inv!=null&&isFinite(inv)&&
+    (dir>0?cur<=inv:cur>=inv);
+  let status='ACTIVE',reason=null;
+  if(ageMs!=null&&ageMs>validityMs){status='EXPIRED';
+    reason='Validity window ('+Math.round(validityMs/60000)+' min for '+tf+') elapsed';}
+  else if(invalidated){status='INVALIDATED';
+    reason='Price crossed invalidation '+fmt(inv);}
+  else if(cur!=null&&(passedEntry||driftPct>tolerancePct)){status='ENTRY MISSED';
+    reason='Price moved '+(driftPct!=null?driftPct.toFixed(3):'?')+
+      '% from entry (tolerance '+tolerancePct+'%)'+(passedEntry?' and passed the entry zone':'');}
+  else if(ageMs!=null&&ageMs>staleSec*1000){status='STALE';
+    reason='Signal age '+Math.round(ageMs/1000)+'s exceeds staleness threshold '+staleSec+'s';}
+  return {status,active:status==='ACTIVE',reason,ageMs,
+    ageSec:ageMs!=null?Math.floor(ageMs/1000):null,
+    generatedAt,expiresAt,validityMs,staleSec,tolerancePct,
+    currentPrice:cur,driftPct,signedDriftPct,passedEntry,invalidated};}
+/* Broker gap: our feed vs the user's typed MT5 bid/ask. Warn when the gap
+   between our price and their executable price is wider than the spread
+   they would pay — our entry is then not their entry. */
+function brokerGap(o={}){
+  const num=v=>v!=null&&isFinite(+v)?+v:null;
+  const appBid=num(o.appBid),appAsk=num(o.appAsk),appPrice=num(o.appPrice);
+  const bid=num(o.brokerBid),ask=num(o.brokerAsk);
+  if(bid==null||ask==null)return null;
+  const brokerSpread=ask-bid;
+  const appSpread=appBid!=null&&appAsk!=null?appAsk-appBid:num(o.appSpread);
+  const appMid=appBid!=null&&appAsk!=null?(appBid+appAsk)/2:appPrice;
+  const brokerMid=(bid+ask)/2;
+  const gapBid=appBid!=null?appBid-bid:null;
+  const gapAsk=appAsk!=null?appAsk-ask:null;
+  const gapMid=appMid!=null?appMid-brokerMid:null;
+  const gapAbs=Math.max(...[gapBid,gapAsk,gapMid].filter(v=>v!=null).map(Math.abs),0);
+  const gapPct=brokerMid>0?gapAbs/brokerMid*100:null;
+  const widerThanSpread=brokerSpread>0&&gapAbs>brokerSpread;
+  return {brokerSpread,appSpread,gapBid,gapAsk,gapMid,gapAbs,gapPct,
+    widerThanSpread,
+    warning:widerThanSpread
+      ?'⚠ Feed gap is wider than the spread you would pay — our price is not your price. Do not enter at the app entry without checking your broker price.'
+      :'Feed gap is within the spread you would pay, but our price is still not your broker price — confirm on MT5 before entering.'};}
+
+global.EWEngine={analyze,backtest,classifyFeed,normalizeQuote,decimalsForSymbol,sessionInfo,validateWaveCandidate,pivotOverlapRatio,mtfMatrix,dynamicLevels,verificationGate,auditNonRepainting,MTF_WEIGHTS,layoutLabels,sanitizeCandles,visibleScale,defaultViewCount,candleBodyWidth,makeTransform,panOffset,zoomCount,anchoredZoomOffset,pinchZoom,priceScaleZoom,timeAxisLabels,declutterZones,lotSize,pipSizeOf,pivots,significantPivots,validateImpulse,
+  classifyCorrection,priceAction,smc,fibonacci,atr,fmt,FIB,makeTtlCache,mergeCandles,trimCandle,SCALP_ATR_FLOOR_PCT,scalpAtrFloorPct,scalpingGates,
+  SIGNAL_VALIDITY_MS,signalValidityMs,signalTolerancePct,signalValidity,brokerGap,isScalpTf};
+if(typeof module!=='undefined')module.exports=global.EWEngine;
+})(typeof window!=='undefined'?window:globalThis);

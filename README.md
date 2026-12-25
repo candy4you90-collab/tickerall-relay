@@ -50,6 +50,19 @@ Never commit real values.
 | `DATA_DIR` | No | Directory for persisted candle JSONL files. Default `./data`. **On Northflank this must be a persistent volume mount** (see below) or history is lost on redeploy |
 | `HISTORY_MAX_BARS` | No | Retention cap per symbol/timeframe. Default `100000` |
 | `HISTORY_SEED_HOURS` | No | On boot, seed gaps from upstream M1 candles for this many hours. Default `168`; `0` disables |
+| `TELEGRAM_BOT_TOKEN` | Watcher | Bot token from @BotFather. Watcher is disabled (health says why) until both Telegram vars are set. Never logged |
+| `TELEGRAM_CHAT_ID` | Watcher | Chat id alerts are sent to. Never logged |
+| `WATCH_ENABLED` | No | `off` disables the watcher even with Telegram vars set |
+| `WATCH_SYMBOLS` | No | Comma-separated broker symbols to watch. Default: the 17 relay symbols (FX, metals, indices, oil; not BTCUSD/ETHUSD) intersected with `SYMBOLS` |
+| `WATCH_TFS` | No | Comma-separated timeframes: `1m 3m 5m 15m 30m 1H 4H 1D` (or `M5 H1` style). Default `1H,4H`; add `5m` for scalping alerts |
+| `WATCH_INTERVAL_SEC` | No | Seconds between watcher runs. Default `300` |
+| `WATCH_MIN_SCORE_MAIN` | No | Main-timeframe score threshold. Default `70` |
+| `WATCH_MIN_SCORE_SCALPING` | No | Scalping (1m/3m/5m) score threshold. Default `65` |
+| `WATCH_MIN_RR_MAIN` / `WATCH_MIN_RR_SCALPING` | No | Minimum R:R. Defaults `2` / `1.25` |
+| `WATCH_MIN_CONFIRMATIONS` | No | Minimum engine confirmations present. Default `3` |
+| `WATCH_COOLDOWN_MIN` | No | Minutes before the same symbol/timeframe/direction can alert again. Default `240`. The same closed bar never alerts twice |
+| `WATCH_MAX_TICK_AGE_SEC` | No | Hard stale block: no alert if the last tick is older. Default `180` |
+| `WATCH_BARS` | No | Closed bars fed to the engine per check. Default `500` |
 
 \* Broker credentials are required to create/re-warm a session when the
 account cools (`409 BROKER_ACCOUNT_NOT_HOT`), even if
@@ -143,3 +156,57 @@ replicas would double-write the same files. If `DATA_DIR` is unwritable
 a loud `WARNING: … IN-MEMORY ONLY …` on stderr at startup/write failure,
 repeated verbatim in `/health` `history.error` with `persistent: false` —
 never a silent reset. Quoting and streaming are never affected.
+
+## Telegram setup watcher (always-on alerts)
+
+The relay is already always-on and already holds the broker session, so
+the watcher runs **inside this process** — no cron job, queue, database,
+or extra host, and no extra cost on the current plan. Every
+`WATCH_INTERVAL_SEC` (default 5 minutes) it reads the relay's own
+persisted **closed** bars for each watch symbol/timeframe, runs the
+bundled Elliott engine (`engine.js`), and sends one Telegram message
+only when all of these hold:
+
+- engine signal present, score ≥ threshold (main 70 / scalping 65),
+  ≥ `WATCH_MIN_CONFIRMATIONS` confirmations, R:R ≥ minimum
+  (main 1:2 / scalping 1.25), scalping ATR-floor and spread gates pass;
+- data fresh: last tick within `WATCH_MAX_TICK_AGE_SEC`, market open,
+  last closed bar current — a restart after downtime never alerts from
+  old bars;
+- not a repeat: same closed bar never alerts twice, and the same
+  symbol/timeframe/direction is cooled down for `WATCH_COOLDOWN_MIN`.
+  Dedupe state persists in `DATA_DIR/watcher-state.json`, so redeploys
+  cannot re-alert the same setup.
+
+Message: symbol, timeframe, direction, score, entry, SL, TP ladder,
+R:R, confirmations, and "Not financial advice. No order placed."
+Alerts are information only; nothing is traded.
+
+Setup: create a bot with @BotFather, message it once, get your chat id
+(e.g. via `https://api.telegram.org/bot<token>/getUpdates`), then set
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as secret env vars and
+redeploy. Until both are set the watcher is disabled and `/health`
+reports `watcher: {enabled: false, reason: ...}`; once running it
+reports symbols/timeframes, thresholds, `lastRunAt`, `alertsSent`,
+`lastAlertAt`, scrubbed `lastError`, and `dedupePersistent`. The token
+and chat id are scrubbed from logs, errors, and `/health` like every
+other secret. To include scalping alerts, set `WATCH_TFS=5m,1H,4H`
+(3m is aggregated from persisted M1).
+
+### Engine sync (important)
+
+`engine.js` in this repo is a **copy** of the Elliott Wave AI app's
+`js/engine.js` — the relay cannot import from the app repo. Whenever
+the app engine changes (scoring, gates, levels), re-copy it before
+deploying the relay, or watcher alerts will silently use the old rules:
+
+```bash
+cp <elliott-wave-ai-pro>/js/engine.js ./engine.js
+npm test   # bundled-engine smoke test must pass
+```
+
+The copy is byte-identical to the app file, so `diff` against the app
+checkout shows immediately whether the relay is behind. Drift is also
+visible live: `/health` `watcher.engineHash` is the first 12 chars of
+the sha256 of the bundled `engine.js`, computed at startup — compare
+with `sha256sum <elliott-wave-ai-pro>/js/engine.js`.

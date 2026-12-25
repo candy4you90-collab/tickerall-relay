@@ -16,6 +16,7 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createWatcher, watcherConfig, ENGINE_HASH } = require('./watcher.js');
 
 const TICKERALL_BASE = 'https://api.tickerall.com';
 const TICKERALL_WS = 'wss://api.tickerall.com/v1/stream';
@@ -24,7 +25,7 @@ const DEFAULT_SYMBOLS =
   'GBPJPY,XAUUSD,XAGUSD,NAS100,SPX500,US30,USOIL,UKOIL,BTCUSD,ETHUSD';
 
 function config(env = process.env) {
-  return {
+  const cfg = {
     key: env.TICKERALL_KEY || '',
     accountId: env.TICKERALL_ACCOUNT_ID || '',
     broker: (env.BROKER || 'mt5').toLowerCase(),
@@ -44,6 +45,8 @@ function config(env = process.env) {
     historySeedHours: env.HISTORY_SEED_HOURS == null
       ? 168 : Math.max(0, Number(env.HISTORY_SEED_HOURS) || 0),
   };
+  cfg.watcher = watcherConfig(env, cfg.symbols);
+  return cfg;
 }
 
 /* ---------------- state ---------------- */
@@ -75,6 +78,7 @@ const state = {
   seqRuns: new Map(), // brokerSymbol -> {epoch, seq, ended:[]}
   candleCache: new Map(), // key -> {at, body}
   history: null, // candle persistence store, set by initHistory()
+  watcher: null, // Telegram setup watcher, set by main()
   stopping: false,
 };
 
@@ -98,7 +102,8 @@ const HISTORY_TZ_NOTE = 'H4/D1 buckets are UTC, not broker server time; ' +
   'do not mix with broker daily bars without alignment.';
 function scrub(text, cfg) {
   let s = String(text == null ? '' : text);
-  for (const secret of [cfg.key, cfg.password, cfg.relaySecret, cfg.accountId, state.accountId]) {
+  for (const secret of [cfg.key, cfg.password, cfg.relaySecret, cfg.accountId, state.accountId,
+    cfg.watcher && cfg.watcher.token, cfg.watcher && cfg.watcher.chatId]) {
     if (secret) s = s.split(secret).join('[redacted]');
   }
   return s.slice(0, 500);
@@ -316,7 +321,7 @@ async function ensureSession(cfg, force = false, fetchImpl = fetch) {
  */
 const HISTORY_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 const HISTORY_TF_MS = {
-  M1: 60000, M5: 300000, M15: 900000, M30: 1800000,
+  M1: 60000, M3: 180000, M5: 300000, // M3 derived for watcher, not persisted M15: 900000, M30: 1800000,
   H1: 3600000, H4: 14400000, D1: 86400000,
 };
 
@@ -939,11 +944,17 @@ function createServer(cfg, deps = {}) {
           noTickWatchdogDelaySec: Math.round(
             (state.watchdogDelay || NO_TICK_WATCHDOG_MS) / 1000),
           history: historyHealth(),
+          watcher: state.watcher ? state.watcher.health()
+            : { enabled: false,
+                reason: (cfg.watcher && cfg.watcher.reason) ||
+                  'watcher not started',
+                engineHash: ENGINE_HASH },
           configured: {
             key: !!cfg.key,
             accountId: !!cfg.accountId,
             credentials: !!(cfg.server && cfg.account && cfg.password),
             relaySecret: !!cfg.relaySecret,
+            telegram: !!(cfg.watcher && cfg.watcher.enabled),
           },
         });
       }
@@ -1043,12 +1054,24 @@ function main() {
     log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
   });
   connectStream(cfg);
+  // Always-on Telegram setup watcher: reads persisted closed bars,
+  // runs the bundled engine, alerts only on fresh confirmed setups.
+  // Disabled cleanly (health says why) without Telegram env vars.
+  state.watcher = createWatcher(cfg.watcher, {
+    getBars: (symbol, historyTf) => historyTf === 'M3'
+      ? aggregateBars(readHistoryBars(symbol, 'M1'), 'M3')
+      : readHistoryBars(symbol, historyTf),
+    getTick: (symbol) => state.ticks.get(symbol) || null,
+    log, logError,
+  });
+  state.watcher.start();
   // Fill pre-boot gaps from upstream M1 candles in the background.
   seedHistory(cfg).catch((e) => log('history seed error:', scrub(e.message, cfg)));
 
   const shutdown = (signal) => {
     log('shutdown', signal);
     state.stopping = true;
+    if (state.watcher) state.watcher.stop();
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     try { if (state.ws) state.ws.close(); } catch {}
     server.close(() => process.exit(0));
@@ -1066,6 +1089,7 @@ module.exports = {
   armNoTickWatchdog, rewarmOrReconnect, nextWatchdogDelay,
   initHistory, ingestTickHistory, appendHistoryBar, mergeHistoryBars,
   readHistoryBars, aggregateBars, bucketStart, seedHistory, historyHealth,
-  parseUpstreamCandles, HISTORY_TIMEFRAMES, HISTORY_TF_MS,
+  parseUpstreamCandles, HISTORY_TIMEFRAMES, HISTORY_TF_MS, scrub,
+  createWatcher, watcherConfig,
   DEFAULT_SYMBOLS, NO_TICK_WATCHDOG_MS, MAX_WATCHDOG_MS,
 };
