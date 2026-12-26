@@ -451,9 +451,9 @@ function confirmationGates(candles,pa,dirSign,opts){
   const bosAligned=!!pa.bos&&((dirSign>0&&pa.bos.startsWith('Bullish'))||(dirSign<0&&pa.bos.startsWith('Bearish')));
   gates.push({name:'Market structure',pass:structAligned||bosAligned,
     label:'Structure '+pa.structure+(bosAligned?' + '+pa.bos:'')+((structAligned||bosAligned)?'':' — no HH/HL (or LH/LL) / break in trade direction')});
-  const r=rsi(candles);
-  gates.push({name:'Momentum (RSI14)',pass:r!=null&&(dirSign>0?(r>=50&&r<=70):(r<=50&&r>=30)),rsi:r,
-    label:'RSI14 '+(r==null?'unavailable':r)+(dirSign>0?' (buy needs 50-70; >70 overbought blocks)':' (sell needs 30-50; <30 oversold blocks)')});
+  const r=rsi(candles),rPrev=rsi(candles.slice(0,-1));
+  gates.push({name:'Momentum (RSI14)',pass:r!=null&&rPrev!=null&&(dirSign>0?(r>50&&r<=70&&r>rPrev):(r<50&&r>=30&&r<rPrev)),rsi:r,
+    label:'RSI14 '+(r==null?'unavailable':r)+' (prev '+(rPrev==null?'—':rPrev)+')'+(dirSign>0?' — long needs RSI>50 and rising (and <=70; >70 overbought blocks)':' — short needs RSI<50 and falling (and >=30; <30 oversold blocks)')});
   const vg=volumeGate(candles,dirSign);
   gates.push({name:'Volume',pass:vg.pass,label:vg.label,available:vg.available});
   const a14=adx(candles);const atrPct=price>0?atr(candles)/price*100:0;
@@ -696,11 +696,16 @@ function specAnalyze(candles,opts={}){
   const htfPass=htfTrend.pass;
   gates.push({name:'1 HTF EMA50/200 trend',pass:htfPass,label:htfTrend.label,
     stale:htfTrend.stale,lastClosedAt:htfTrend.lastClosedAt});
-  // 2 BOS
-  const bosPass=!!bos&&bos.dir===dirSign&&bos.ageBars<=BOS_MAX_AGE_BARS;
-  gates.push({name:'2 Break of structure',pass:bosPass,
+  // 2 BOS — invalidated if price fell back through trigger level.
+  // No tolerance: long entry/close <= broken swing high, or short >=
+  // broken swing low, means break did not hold.
+  const bosInvalidated=!!bos&&((bos.dir>0&&price<=bos.level)||(bos.dir<0&&price>=bos.level));
+  if(bos)bos.invalidated=bosInvalidated;
+  const bosPass=!!bos&&bos.dir===dirSign&&bos.ageBars<=BOS_MAX_AGE_BARS&&!bosInvalidated;
+  gates.push({name:'2 Break of structure',pass:bosPass,invalidated:bosInvalidated,
     label:bos?((bos.dir>0?'Bullish':'Bearish')+' BOS close beyond swing '+(bos.dir>0?'high':'low')+' '+fmt(bos.level)+
-      ', '+bos.ageBars+' bars ago (max age '+BOS_MAX_AGE_BARS+')'+(bos.ageBars>BOS_MAX_AGE_BARS?' — STALE':''))
+      ', '+bos.ageBars+' bars ago (max age '+BOS_MAX_AGE_BARS+')'+(bos.ageBars>BOS_MAX_AGE_BARS?' — STALE':'')+
+      (bosInvalidated?' — price fell back '+(bos.dir>0?'below':'above')+' trigger '+fmt(bos.level)+' (entry '+fmt(price)+') — BOS invalidated':''))
       :'No confirmed break of structure (no entry into middle of range)'});
   // 3 RSI
   const r=rsi(candles),rPrev=rsi(candles.slice(0,-1));
@@ -708,7 +713,8 @@ function specAnalyze(candles,opts={}){
     (dirSign>0?(r>50&&r<=70&&r>rPrev):(r<50&&r>=30&&r<rPrev));
   gates.push({name:'3 Momentum (RSI14)',pass:rsiPass,rsi:r,
     label:'RSI14 '+(r==null?'unavailable':r)+' (prev '+(rPrev==null?'—':rPrev)+')'+
-      (dirSign>0?' — long needs 50<RSI<=70 and rising':dirSign<0?' — short needs 30<=RSI<50 and falling':'')});
+      (dirSign>0?' — long needs RSI>50 and rising (prev '+(rPrev==null?'—':rPrev)+', and <=70)'+(r!=null&&rPrev!=null&&r>50&&r<=70&&r<=rPrev?' — RSI is above 50 but falling, so this gate fails':'')
+       :dirSign<0?' — short needs RSI<50 and falling (prev '+(rPrev==null?'—':rPrev)+', and >=30)'+(r!=null&&rPrev!=null&&r<50&&r>=30&&r>=rPrev?' — RSI is below 50 but rising, so this gate fails':''):'')});
   // 4 Volume
   const vols=candles.map(c=>+c.v||0);
   const avg20=vols.length>20?vols.slice(-21,-1).reduce((s,v)=>s+v,0)/20:0;
@@ -730,10 +736,11 @@ function specAnalyze(candles,opts={}){
       (a>0?(range20/a).toFixed(2):'—')+'xATR (needs >=1.5xATR)'});
   // 6 Location
   const locDist=bos?Math.abs(price-bos.level):null;
-  const locPass=!!bos&&a>0&&locDist<=0.5*a;
-  gates.push({name:'6 Location (<=0.5xATR of trigger)',pass:locPass,
-    label:bos?'Entry '+fmt(price)+' is '+(a>0?(locDist/a).toFixed(2):'—')+
-      'xATR from trigger level '+fmt(bos.level)+' (max 0.5xATR; further = late, no signal)'
+  const locPass=!!bos&&!bosInvalidated&&a>0&&locDist<=0.5*a;
+  gates.push({name:'6 Location (<=0.5xATR of trigger)',pass:locPass,invalidated:bosInvalidated,
+    label:bos?(bosInvalidated?'Entry '+fmt(price)+' — price fell back '+(bos.dir>0?'below':'above')+' trigger '+fmt(bos.level)+' — BOS invalidated, no signal'
+      :'Entry '+fmt(price)+' is '+(a>0?(locDist/a).toFixed(2):'—')+
+      'xATR from trigger level '+fmt(bos.level)+' (max 0.5xATR; further in trade direction = late, no signal)')
       :'No trigger level (no BOS)'});
   const gatesPass=!!direction&&gates.every(g=>g.pass);
   let levels=null,reject=null,levelReject=null,costGate=null;
@@ -931,7 +938,7 @@ function analyze(inputCandles,opts={}){
   const subMetrics={
     structureValidity:structureOk?Math.round(30*(primary?primary.confidence:0.5)/0.95):0,
     mtfAlignment:(()=>{const raw=mtf.available?Math.round(20*mtf.alignment):(opts.htfBias&&direction&&opts.htfBias===dirSign?12:(!opts.htfBias&&direction?6:0));return emaGatePass===false?Math.min(raw,6):raw;})(), // Elliott MTF alignment: capped at neutral half-credit 6/20 when HTF EMA50/200 gate fails — never a full confirmation (different measure)
-    liquidityBosChoch:((pa.bos||pa.choch)?12:0)+(smcAligned?8:0),
+    liquidityBosChoch:(((pa.bos||pa.choch)||(!legacy&&spec&&spec.gates[1]&&spec.gates[1].pass&&spec.dirSign===dirSign))?12:0)+(smcAligned?8:0),
     fibonacciConfluence:nearFib.length>=2?10:nearFib.length===1?5:0,
     atrDistance:Math.round(10*atrDist),
     spreadQuality:Math.round(10-spreadPenalty),
@@ -942,7 +949,15 @@ function analyze(inputCandles,opts={}){
   note(structureOk,'Valid Elliott structure aligned with direction');
   note(correction.confirmed&&correction.complete,'Corrective pattern confirmed & complete ('+correction.name+')');
   note(nearFib.length>=2,'Fibonacci confluence (≥2 levels within 0.35 ATR)');
-  note(!!pa.bos||!!pa.choch,'Price-action confirmation (BOS/CHoCH)');
+  // Shared BOS logic: spec gate 2 (detectBOS, significant swings, age<=20,
+  // not invalidated) IS price-action BOS confirmation. Legacy pa.bos uses
+  // last fractal swing + current price only, so it can disagree; count
+  // either, but never contradict a passing gate 2.
+  const specBosPass=!legacy&&!!(spec&&spec.gates[1]&&spec.gates[1].pass&&spec.dirSign===dirSign&&dirSign!==0);
+  const paBos=!!pa.bos||!!pa.choch||specBosPass;
+  note(paBos,'Price-action confirmation (BOS/CHoCH — same BOS as entry condition 2)'+
+    (specBosPass&&!pa.bos&&!pa.choch?' — via entry condition 2 BOS':'')+
+    (!paBos&&spec&&spec.bos&&spec.bos.invalidated?' — BOS invalidated, price fell back through trigger':''));
   note(smcAligned,'SMC confirmation (FVG / order block / sweep)');
   const elliottAligned=mtf.available?mtf.state==='ALIGNED':(!!opts.htfBias&&direction&&opts.htfBias===dirSign);
   if(elliottAligned&&emaGatePass===false)
