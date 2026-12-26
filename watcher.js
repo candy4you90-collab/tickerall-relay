@@ -123,7 +123,7 @@ function watcherConfig(env = process.env, subscribedSymbols = []) {
     timeframes,
     invalidTfs,
     intervalSec: num(env, 'WATCH_INTERVAL_SEC', 300, 30, 86400),
-    minScoreMain: num(env, 'WATCH_MIN_SCORE_MAIN', 70, 0, 100),
+    minScoreMain: num(env, 'WATCH_MIN_SCORE_MAIN', 65, 0, 100),
     minScoreScalping: num(env, 'WATCH_MIN_SCORE_SCALPING', 65, 0, 100),
     minRrMain: num(env, 'WATCH_MIN_RR_MAIN', 2, 0, 20),
     minRrScalping: num(env, 'WATCH_MIN_RR_SCALPING', 1.25, 0, 20),
