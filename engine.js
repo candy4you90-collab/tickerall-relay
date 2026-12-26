@@ -511,15 +511,23 @@ function costModel(symbol,price,opts={}){
   else if(SPREAD_TABLE[sym]){const pip=pipSizeOf(sym)||0.0001;
     spreadPrice=SPREAD_TABLE[sym].pips*pip;
     spreadLabel=sym+' spread '+SPREAD_TABLE[sym].pips+' pips ('+SPREAD_TABLE[sym].src+')';}
-  else if(crypto){spreadPrice=price>0?price*0.0001:0;feePctPerSide=0.10;
-    spreadLabel='crypto exchange assumption: 1bp spread + 0.10%/side taker fee';}
+  else if(crypto){spreadPrice=price>0?price*0.0001:0;
+    feePctPerSide=opts.cryptoFeePctPerSide!=null?+opts.cryptoFeePctPerSide:0.10;
+    spreadLabel='crypto exchange assumption: 1bp spread + '+feePctPerSide+
+      '%/side fee (default Binance spot taker 0.10%/side; configurable — maker/BNB discount lowers it)';}
   else if(price>0){spreadPrice=price*0.0002;
     spreadLabel='spread assumption 2bp of price (no table entry for '+sym+')';}
   else{spreadPrice=0;spreadLabel='spread unknown (no price)';}
   if(opts.feePct!=null)feePctPerSide=opts.feePct;
   const slipPct=opts.slipPct!=null?opts.slipPct:0;
+  // Round-trip cost in price units: spread once + fee on BOTH sides.
+  // Slippage is separate (backtest entry adjustment), not in this gate.
+  const roundTripCostPrice=spreadPrice+(price>0?2*feePctPerSide/100*price:0);
   return {symbol:sym,spreadPrice,spreadLabel,feePctPerSide,slipPct,
-    label:spreadLabel+'; fee '+feePctPerSide+'%/side; slippage '+slipPct+'%'};
+    roundTripCostPrice,
+    roundTripCostPct:price>0?+(roundTripCostPrice/price*100).toFixed(5):null,
+    label:spreadLabel+'; fee '+feePctPerSide+'%/side; slippage '+slipPct+
+      '%; round-trip cost '+(price>0?(roundTripCostPrice/price*100).toFixed(3)+'% of price':'unknown')};
 }
 /* Confirmed swing pivots (fractal k=2): a pivot at bar i is only known
    at bar i+2, so BOS detection never uses an unconfirmed swing. */
@@ -596,6 +604,28 @@ function specLevels(candles,dirSign,entry,a,opts={}){
         ' — recorded for audit, does not reject)',
       'TP2 mechanical 3R = '+fmt(tp2)]};
 }
+/* Cost-efficiency gate: stop must be >=10x round-trip cost, so cost
+   is at most 0.1R. Pure per-symbol arithmetic — NO timeframe list:
+   FX 5m (0.6pip vs 6-10pip stop) passes, crypto 5m (0.3-0.5% stop vs
+   0.20% round trip) fails, crypto 1H/4H (1-3% stop) passes. If fees
+   or spread change, the gate adapts with no rule edit. */
+const COST_GATE_MULTIPLE=10;
+function costGateCheck(symbol,price,stopDistance,opts={}){
+  const cm=costModel(symbol,price,opts);
+  const multiple=opts.costGateMultiple!=null?+opts.costGateMultiple:COST_GATE_MULTIPLE;
+  const cost=cm.roundTripCostPrice;
+  const costR=stopDistance>0?cost/stopDistance:null;
+  const pass=opts.costGate===false||(stopDistance>0&&cost>=0&&stopDistance>=multiple*cost);
+  return {pass,enabled:opts.costGate!==false,multiple,
+    roundTripCostPrice:cost,roundTripCostPct:cm.roundTripCostPct,
+    stopDistance,costR:costR==null?null:+costR.toFixed(4),
+    stopToCostMultiple:cost>0?+(stopDistance/cost).toFixed(2):null,
+    requiredStopDistance:+(multiple*cost).toFixed(8),costModel:cm,
+    label:'Round-trip cost '+(cm.roundTripCostPct!=null?cm.roundTripCostPct.toFixed(3)+'% of price':'unknown')+
+      ' = '+(costR==null?'—':costR.toFixed(3)+'R')+' of the stop (gate: cost <= '+
+      (1/multiple).toFixed(2)+'R, stop >= '+multiple+'x round-trip cost) — '+
+      (pass?'PASS':'FAIL: stop too small vs cost, setup cannot win after costs')};
+}
 function specAnalyze(candles,opts={}){
   const n=candles.length,price=candles[n-1].c,a=atr(candles);
   const tf=opts.tf||'1H',htfInfo=HTF_MAP[tf]||HTF_MAP['1H'];
@@ -657,10 +687,17 @@ function specAnalyze(candles,opts={}){
       'xATR from trigger level '+fmt(bos.level)+' (max 0.5xATR; further = late, no signal)'
       :'No trigger level (no BOS)'});
   const gatesPass=!!direction&&gates.every(g=>g.pass);
-  let levels=null,reject=null,levelReject=null;
+  let levels=null,reject=null,levelReject=null,costGate=null;
   if(gatesPass){
     levels=specLevels(candles,dirSign,price,a,opts);
     if(levels.reject){reject=levels.reject;levelReject=levels;levels=null;}
+    else{
+      costGate=costGateCheck(opts.symbol,price,levels.risk,opts);
+      if(!costGate.pass){
+        reject='Cost-efficiency gate: '+costGate.label+' — NO TRADE';
+        levelReject={reject,rejectCode:'cost-efficiency',costGate,
+          sl:levels.sl,dist:levels.risk,nearestStructure:levels.nearestStructure};
+        levels=null;}}
   }
   // 12 one position per symbol / no same-leg re-entry after stop-out
   let positionBlock=null;
@@ -671,7 +708,7 @@ function specAnalyze(candles,opts={}){
   if(!positionBlock&&opts.lastStopOut&&legId&&opts.lastStopOut.legId===legId)
     positionBlock='No re-entry in same direction within same structural leg after stop-out ('+legId+')';
   const cm=costModel(opts.symbol,price,opts);
-  return {direction,dirSign,gates,gatesPass,bos,legId,levels,reject,levelReject,
+  return {direction,dirSign,gates,gatesPass,bos,legId,levels,reject,levelReject,costGate,
     positionBlock,htf:{tf:htfInfo.tf,bars:htfCloses.length,ema50:e50,ema200:e200,price:htfPrice},
     atr:a,price,rsi:r,adx:a14,costModel:cm,
     signal:(gatesPass&&levels&&!positionBlock)?true:false};
@@ -882,6 +919,9 @@ function analyze(inputCandles,opts={}){
         invalidation:lv.invalidation,levelBasis:lv.basis,legId:spec.legId,
         bos:spec.bos,htf:spec.htf,costModel:spec.costModel,
         spreadUsed:spec.costModel.spreadPrice,spreadLabel:spec.costModel.spreadLabel,
+        costGate:spec.costGate||null,
+        roundTripCostR:spec.costGate?spec.costGate.costR:null,
+        roundTripCostPct:spec.costGate?spec.costGate.roundTripCostPct:null,
         nearestStructure:lv.nearestStructure||null,targetMode:lv.targetMode||'mechanical',
         stopDistance:dist(lv.sl),stopDistanceAtr:+(lv.risk/a).toFixed(3),
         targetDistance:dist(lv.tp[0]),
@@ -890,7 +930,8 @@ function analyze(inputCandles,opts={}){
         reasons:[...gates.map(g=>'✓ '+g.name+' — '+g.label),...lv.basis,
           'Stop distance '+dist(lv.sl).price+' ('+(lv.risk/a).toFixed(2)+'xATR'+
           (dist(lv.sl).pips!=null?', '+dist(lv.sl).pips+' pips':'')+'), TP1 '+lv.tpR[0]+
-          'R, TP2 '+lv.tpR[1]+'R, spread used: '+spec.costModel.label],
+          'R, TP2 '+lv.tpR[1]+'R, spread used: '+spec.costModel.label,
+          'Cost-efficiency: '+(spec.costGate?spec.costGate.label:'not evaluated')],
         exitRule:'Automatic close only at SL or TP — no breakeven/trailing/time exit (manual journal exit flagged manual, excluded from strategy stats)',
         time:new Date(opts.now??Date.now()).toISOString()};
     }else{
@@ -997,14 +1038,16 @@ function backtest(candles,opts={}){
     const funnel=useSpec?{evaluatedBars:0,gateNames:[],rejectedAtGate:[0,0,0,0,0,0],
       independentGateFails:[0,0,0,0,0,0],survivorsAfterGate:[0,0,0,0,0,0],
       allSixPass:0,stopCapRejects:0,otherLevelRejects:0,
-      oldTargetStructureRejects:0,targetStructureRejects:0,
+      oldTargetStructureRejects:0,targetStructureRejects:0,costGateRejects:0,costGateEnabled:opts.costGate!==false,
       positionBlocks:0,signalBars:0,targetMode:opts.targetMode||'mechanical'}:null;
     while(i<candles.length-5){
       let s=null,pattern='spec';
       if(useSpec){
         const slice=candles.slice(Math.max(0,i-1599),i+1);
         let sp;try{sp=specAnalyze(slice,{symbol:opts.symbol,tf,lastStopOut,
-          targetMode:opts.targetMode,
+          targetMode:opts.targetMode,costGate:opts.costGate,
+          costGateMultiple:opts.costGateMultiple,
+          cryptoFeePctPerSide:opts.cryptoFeePctPerSide,
           spreadPrice:opts.spreadPrice,feePct:opts.feePct,slipPct:opts.slipPct});}
         catch(e){i+=1;continue;}
         funnel.evaluatedBars++;
@@ -1018,6 +1061,7 @@ function backtest(candles,opts={}){
           funnel.allSixPass++;
           const lr=sp.levelReject;
           if(lr&&lr.rejectCode==='stop-cap')funnel.stopCapRejects++;
+          else if(lr&&lr.rejectCode==='cost-efficiency')funnel.costGateRejects++;
           else if(lr&&lr.rejectCode==='target-structure'){
             funnel.targetStructureRejects++;funnel.oldTargetStructureRejects++;}
           else if(lr)funnel.otherLevelRejects++;
@@ -1102,7 +1146,7 @@ function backtest(candles,opts={}){
   const nonRepainting=auditNonRepainting(candles,opts);
   const out={results,funnel:results['Full engine']?results['Full engine'].funnel:null,nonRepainting,period:[candles[0]?.t,candles[candles.length-1]?.t],
     splitTime:candles[split]?.t,candles:candles.length,costModel:cm,
-    settings:{minScore:opts.minScore??65,minRR,rules:opts.rules||'spec',targetMode:opts.targetMode||'mechanical',atrFloorPct,
+    settings:{minScore:opts.minScore??65,minRR,rules:opts.rules||'spec',targetMode:opts.targetMode||'mechanical',costGate:opts.costGate!==false,costGateMultiple:opts.costGateMultiple??COST_GATE_MULTIPLE,atrFloorPct,
       symbol:opts.symbol||null,tf,costModel:cm.label,
       variants:Object.keys(variants)}};out.verification=verificationGate(out);return out;
 }
@@ -1392,7 +1436,7 @@ function brokerGap(o={}){
       ?'⚠ Feed gap is wider than the spread you would pay — our price is not your price. Do not enter at the app entry without checking your broker price.'
       :'Feed gap is within the spread you would pay, but our price is still not your broker price — confirm on MT5 before entering.'};}
 
-global.EWEngine={analyze,backtest,specAnalyze,specLevels,detectBOS,costModel,aggregateCandles,HTF_MAP,BOS_MAX_AGE_BARS,confirmationGates,rsi,adx,classifyFeed,normalizeQuote,decimalsForSymbol,sessionInfo,validateWaveCandidate,pivotOverlapRatio,mtfMatrix,dynamicLevels,verificationGate,auditNonRepainting,MTF_WEIGHTS,layoutLabels,sanitizeCandles,visibleScale,defaultViewCount,candleBodyWidth,makeTransform,panOffset,zoomCount,anchoredZoomOffset,pinchZoom,priceScaleZoom,timeAxisLabels,declutterZones,lotSize,pipSizeOf,pivots,significantPivots,validateImpulse,
+global.EWEngine={analyze,backtest,specAnalyze,specLevels,detectBOS,costModel,costGateCheck,COST_GATE_MULTIPLE,aggregateCandles,HTF_MAP,BOS_MAX_AGE_BARS,confirmationGates,rsi,adx,classifyFeed,normalizeQuote,decimalsForSymbol,sessionInfo,validateWaveCandidate,pivotOverlapRatio,mtfMatrix,dynamicLevels,verificationGate,auditNonRepainting,MTF_WEIGHTS,layoutLabels,sanitizeCandles,visibleScale,defaultViewCount,candleBodyWidth,makeTransform,panOffset,zoomCount,anchoredZoomOffset,pinchZoom,priceScaleZoom,timeAxisLabels,declutterZones,lotSize,pipSizeOf,pivots,significantPivots,validateImpulse,
   classifyCorrection,priceAction,smc,fibonacci,atr,fmt,FIB,makeTtlCache,mergeCandles,trimCandle,SCALP_ATR_FLOOR_PCT,scalpAtrFloorPct,scalpingGates,
   SIGNAL_VALIDITY_MS,signalValidityMs,signalTolerancePct,signalValidity,brokerGap,isScalpTf};
 if(typeof module!=='undefined')module.exports=global.EWEngine;
