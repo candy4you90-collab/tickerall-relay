@@ -441,12 +441,12 @@ function confirmationGates(candles,pa,dirSign,opts){
   const price=candles[candles.length-1].c,gates=[];
   let htfPass,htfLabel;
   if(opts.htfBias){htfPass=Math.sign(opts.htfBias)===dirSign;
-    htfLabel='HTF trend '+(opts.htfBias>0?'bullish':'bearish')+(htfPass?' aligns':' opposes');}
+    htfLabel='Elliott HTF bias '+(opts.htfBias>0?'bullish':'bearish')+(htfPass?' aligns':' opposes');}
   else{const closes=candles.map(c=>c.c);const e=ema(closes,50),ePrev=ema(closes.slice(0,-10),50);
     const trend=(e!=null&&price>e&&ePrev!=null&&e>ePrev)?1:(e!=null&&price<e&&ePrev!=null&&e<ePrev)?-1:0;
     htfPass=trend===dirSign;
     htfLabel='Higher-degree trend proxy (price vs EMA50 + slope): '+(trend>0?'bullish':trend<0?'bearish':'neutral/none')+(htfPass?' aligns':' — does not align');}
-  gates.push({name:'HTF trend',pass:!!htfPass,label:htfLabel});
+  gates.push({name:'HTF bias / EMA50 proxy (legacy, not EMA50/200 gate)',pass:!!htfPass,label:htfLabel});
   const structAligned=dirSign>0?pa.structure.startsWith('Bullish'):pa.structure.startsWith('Bearish');
   const bosAligned=!!pa.bos&&((dirSign>0&&pa.bos.startsWith('Bullish'))||(dirSign<0&&pa.bos.startsWith('Bearish')));
   gates.push({name:'Market structure',pass:structAligned||bosAligned,
@@ -481,7 +481,16 @@ const HTF_MAP={'1MIN':{tf:'15M',factor:15},'3M':{tf:'15M',factor:5},
   '5M':{tf:'30M',factor:6},'15M':{tf:'1H',factor:4},'30M':{tf:'4H',factor:8},
   '1H':{tf:'4H',factor:4},'4H':{tf:'1D',factor:6},'1D':{tf:'1W',factor:7},
   '1W':{tf:'1M',factor:4},'1M':{tf:'1M',factor:1}};
-function aggregateCandles(candles,factor){
+const TF_MS_ENGINE={'1MIN':60000,'3M':180000,'5M':300000,'15M':900000,
+  '30M':1800000,'1H':3600000,'4H':14400000,'1D':86400000,'1W':604800000,
+  '1M':2592000000};
+function aggregateCandles(candles,factor,bucketMs){
+  if(bucketMs>0){ // epoch-aligned HTF buckets (UTC), not slice chunks
+    const out=[];let cur=null;
+    for(const c of candles){const bt=Math.floor(c.t/bucketMs)*bucketMs;
+      if(!cur||cur.t!==bt){cur={t:bt,o:c.o,h:c.h,l:c.l,c:c.c,v:+c.v||0};out.push(cur);}
+      else{cur.h=Math.max(cur.h,c.h);cur.l=Math.min(cur.l,c.l);cur.c=c.c;cur.v+=+c.v||0;}}
+    return out;}
   if(!factor||factor<=1)return candles.slice();
   const out=[];
   for(let i=0;i<candles.length;i+=factor){
@@ -490,6 +499,48 @@ function aggregateCandles(candles,factor){
       l:Math.min(...chunk.map(c=>c.l)),c:chunk[chunk.length-1].c,
       v:chunk.reduce((s,c)=>s+(+c.v||0),0)});}
   return out;}
+/* THE one HTF EMA50/200 trend measure (spec gate 1). Distinct from
+   Elliott MTF structure alignment (weighted TF bias in analyze()):
+   the two can legitimately disagree, so they are named differently
+   and alignment is never counted when this gate fails.
+   Closed candles only: a forming HTF bar (t+htfMs > asOf) is dropped.
+   Stale = last closed HTF bar ended more than one HTF period before
+   the entry candle closed (HTF feed lagging the entry feed; a shared
+   weekend gap ages both together and is not stale). Stale fails. */
+function htfEmaTrend(htfCandles,dirSign,opts={}){
+  const htfMs=opts.htfMs||TF_MS_ENGINE[opts.htfTf]||3600000;
+  const asOf=opts.asOf!=null?opts.asOf:opts.now;
+  const all=htfCandles||[];
+  const closed=(asOf!=null&&htfMs>0)?all.filter(c=>c.t+htfMs<=asOf):all.slice();
+  const formingDropped=all.length-closed.length;
+  const closes=closed.map(c=>c.c);
+  const e50=ema(closes,50),e200=ema(closes,200);
+  const price=closes.length?closes[closes.length-1]:null;
+  const last=closed.length?closed[closed.length-1]:null;
+  const lastClosedAt=last?last.t+htfMs:null;
+  const entryClose=opts.entryClose!=null?opts.entryClose:asOf;
+  const ageMs=(lastClosedAt!=null&&entryClose!=null)?entryClose-lastClosedAt:null;
+  const stale=ageMs!=null&&ageMs>htfMs+60000;
+  const entryPrice=opts.entryPrice;
+  const divergencePct=(entryPrice!=null&&price)?+((entryPrice-price)/price*100).toFixed(3):null;
+  const aligned=!!dirSign&&e50!=null&&e200!=null&&closes.length>=200&&price!=null&&
+    (dirSign>0?(e50>e200&&price>e50&&price>e200)
+             :(e50<e200&&price<e50&&price<e200));
+  const pass=aligned&&!stale;
+  const ageMin=ageMs==null?null:Math.round(ageMs/60000);
+  const label='HTF '+(opts.htfTf||'')+' last CLOSED candle'+
+    (lastClosedAt!=null?' closed '+new Date(lastClosedAt).toISOString():' (none)')+
+    ' ('+closes.length+' closed bars'+(opts.sourceLabel?', '+opts.sourceLabel:'')+
+    (formingDropped?', forming HTF bar excluded':'')+'): price '+(price==null?'—':fmt(price))+
+    ', EMA50 '+(e50==null?'unavailable (<50 bars)':fmt(e50))+
+    ', EMA200 '+(e200==null?'unavailable (<200 bars)':fmt(e200))+
+    (entryPrice!=null?', entry '+fmt(entryPrice)+
+      (divergencePct!=null?' (divergence from HTF close '+(divergencePct>=0?'+':'')+divergencePct+'%)':''):'')+
+    (ageMin!=null?', HTF close age vs entry close '+ageMin+' min':'')+
+    (stale?' — STALE HTF DATA (last closed HTF bar ended >1 HTF period before entry candle closed), gate blocks':'')+
+    (dirSign>0?' — long needs HTF price>EMA50>EMA200':dirSign<0?' — short needs HTF price<EMA50<EMA200':' — no direction');
+  return {pass,aligned,stale,price,ema50:e50,ema200:e200,bars:closes.length,
+    lastClosedAt,ageMs,formingDropped,divergencePct,label,tf:opts.htfTf||null};}
 /* Real spread table (price units). User-specified: EUR/USD 0.6p,
    GBP/USD 0.8p, USD/JPY 0.7p, XAU/USD 0.25. Others are stated
    assumptions (typical retail MT5): see label. Crypto: exchange
@@ -633,20 +684,18 @@ function specAnalyze(candles,opts={}){
   const dirSign=bos?bos.dir:(opts.biasSign||0);
   const direction=dirSign>0?'BUY':dirSign<0?'SELL':null;
   const gates=[];
-  // 1 HTF EMA alignment
+  // 1 HTF EMA50/200 trend — shared htfEmaTrend(), closed HTF bars only
+  const entryTfMs=opts.tfMs||TF_MS_ENGINE[tf]||3600000;
+  const entryClose=candles[n-1].t+entryTfMs;
+  const htfMs=TF_MS_ENGINE[htfInfo.tf]||htfInfo.factor*entryTfMs;
   const htfCandles=(opts.htfCandles&&opts.htfCandles.length)?opts.htfCandles
-    :aggregateCandles(candles,htfInfo.factor);
-  const htfCloses=htfCandles.map(c=>c.c);
-  const e50=ema(htfCloses,50),e200=ema(htfCloses,200);
-  const htfPrice=htfCloses[htfCloses.length-1];
-  const htfPass=!!dirSign&&e50!=null&&e200!=null&&htfCloses.length>=200&&
-    (dirSign>0?(e50>e200&&htfPrice>e50&&htfPrice>e200)
-             :(e50<e200&&htfPrice<e50&&htfPrice<e200));
-  gates.push({name:'1 HTF trend (EMA50/200)',pass:htfPass,
-    label:'HTF '+htfInfo.tf+' ('+htfCloses.length+' bars'+(opts.htfCandles?', real HTF candles':', aggregated x'+htfInfo.factor)+'): price '+fmt(htfPrice)+
-      ', EMA50 '+(e50==null?'unavailable (<50 bars)':fmt(e50))+
-      ', EMA200 '+(e200==null?'unavailable (<200 bars)':fmt(e200))+
-      (dirSign>0?' — long needs price>EMA50>EMA200':dirSign<0?' — short needs price<EMA50<EMA200':' — no direction')});
+    :aggregateCandles(candles,htfInfo.factor,htfMs);
+  const htfTrend=htfEmaTrend(htfCandles,dirSign,{htfTf:htfInfo.tf,htfMs,
+    asOf:opts.now!=null?opts.now:entryClose,entryClose,entryPrice:price,
+    sourceLabel:opts.htfCandles?'real HTF candles':'aggregated x'+htfInfo.factor+' (epoch buckets)'});
+  const htfPass=htfTrend.pass;
+  gates.push({name:'1 HTF EMA50/200 trend',pass:htfPass,label:htfTrend.label,
+    stale:htfTrend.stale,lastClosedAt:htfTrend.lastClosedAt});
   // 2 BOS
   const bosPass=!!bos&&bos.dir===dirSign&&bos.ageBars<=BOS_MAX_AGE_BARS;
   gates.push({name:'2 Break of structure',pass:bosPass,
@@ -709,7 +758,7 @@ function specAnalyze(candles,opts={}){
     positionBlock='No re-entry in same direction within same structural leg after stop-out ('+legId+')';
   const cm=costModel(opts.symbol,price,opts);
   return {direction,dirSign,gates,gatesPass,bos,legId,levels,reject,levelReject,costGate,
-    positionBlock,htf:{tf:htfInfo.tf,bars:htfCloses.length,ema50:e50,ema200:e200,price:htfPrice},
+    positionBlock,htf:{tf:htfInfo.tf,bars:htfTrend.bars,ema50:htfTrend.ema50,ema200:htfTrend.ema200,price:htfTrend.price,pass:htfTrend.pass,aligned:htfTrend.aligned,stale:htfTrend.stale,lastClosedAt:htfTrend.lastClosedAt,ageMs:htfTrend.ageMs,formingDropped:htfTrend.formingDropped,divergencePct:htfTrend.divergencePct},
     atr:a,price,rsi:r,adx:a14,costModel:cm,
     signal:(gatesPass&&levels&&!positionBlock)?true:false};
 }
@@ -852,11 +901,23 @@ function analyze(inputCandles,opts={}){
   if(pa.structure.startsWith('Bullish')){bias+=0.7;why.push('Price action bullish structure');}
   if(pa.structure.startsWith('Bearish')){bias-=0.7;why.push('Price action bearish structure');}
   if(pa.bos){bias+=pa.bos.startsWith('Bullish')?0.6:-0.6;why.push(pa.bos);}
-  if(opts.htfBias){bias+=opts.htfBias*0.8;why.push('Higher-timeframe bias '+(opts.htfBias>0?'bullish':'bearish'));}
+  if(opts.htfBias){bias+=opts.htfBias*0.8;why.push('Elliott HTF bias (MTF rows) '+(opts.htfBias>0?'bullish':'bearish'));}
   const direction=bias>0.4?'BUY':bias<-0.4?'SELL':null;
   const dirSign=direction==='BUY'?1:direction==='SELL'?-1:0;
   /* --- MTF matrix: weighted, HTF-gated, conflict-penalized --- */
   const mtf=mtfMatrix(opts.mtfRows||[],direction);
+  const legacy=opts.rules==='legacy';
+  /* SPEC PATH: six conditions exhaustive. Confluence score and Elliott
+     validity are informational only — adding them as extra gates would
+     change the specification quietly, so they do not block a signal.
+     Computed before score/present so Elliott MTF alignment can be
+     demoted when the HTF EMA50/200 gate (a different measure) fails. */
+  const spec=legacy?null:specAnalyze(candles,{...opts,tf:opts.tf||tfFromMs(opts.tfMs),
+    biasSign:dirSign||(bias>=0?1:-1)});
+  const emaGatePass=legacy?null:!!(spec&&spec.htf&&spec.htf.pass&&spec.dirSign===dirSign&&dirSign!==0);
+  // EMA gate is evaluated for the spec (BOS) direction; Elliott alignment
+  // is for the bias direction. Counted only when both directions agree
+  // AND the EMA gate passes — otherwise the two lines contradict.
   /* --- Transparent sub-metrics (sum = score, capped under conflict) --- */
   const nearFib=fib.levels.filter(l=>Math.abs(l.price-price)<=0.35*a);
   const smcAligned=sm.items.some(x=>x.valid&&direction&&
@@ -869,7 +930,7 @@ function analyze(inputCandles,opts={}){
   const spreadPenalty=spreadPct==null?5:clamp(spreadPct/maxSpreadPct*10,0,10);
   const subMetrics={
     structureValidity:structureOk?Math.round(30*(primary?primary.confidence:0.5)/0.95):0,
-    mtfAlignment:mtf.available?Math.round(20*mtf.alignment):(opts.htfBias&&direction&&opts.htfBias===dirSign?12:(!opts.htfBias&&direction?6:0)), // HTF neutral = half credit, not a veto
+    mtfAlignment:(()=>{const raw=mtf.available?Math.round(20*mtf.alignment):(opts.htfBias&&direction&&opts.htfBias===dirSign?12:(!opts.htfBias&&direction?6:0));return emaGatePass===false?Math.min(raw,6):raw;})(), // Elliott MTF alignment: capped at neutral half-credit 6/20 when HTF EMA50/200 gate fails — never a full confirmation (different measure)
     liquidityBosChoch:((pa.bos||pa.choch)?12:0)+(smcAligned?8:0),
     fibonacciConfluence:nearFib.length>=2?10:nearFib.length===1?5:0,
     atrDistance:Math.round(10*atrDist),
@@ -883,8 +944,11 @@ function analyze(inputCandles,opts={}){
   note(nearFib.length>=2,'Fibonacci confluence (≥2 levels within 0.35 ATR)');
   note(!!pa.bos||!!pa.choch,'Price-action confirmation (BOS/CHoCH)');
   note(smcAligned,'SMC confirmation (FVG / order block / sweep)');
-  note(mtf.available?mtf.state==='ALIGNED':(!!opts.htfBias&&direction&&opts.htfBias===dirSign),
-    !mtf.available&&!opts.htfBias?'Higher-timeframe alignment (HTF neutral — not confirmed, not a veto)':'Higher-timeframe alignment');
+  const elliottAligned=mtf.available?mtf.state==='ALIGNED':(!!opts.htfBias&&direction&&opts.htfBias===dirSign);
+  if(elliottAligned&&emaGatePass===false)
+    missing.push('Elliott MTF structure alignment present but NOT counted as a confirmation — HTF EMA50/200 trend gate failed (different measure)');
+  else note(elliottAligned,
+    !mtf.available&&!opts.htfBias?'Elliott MTF structure alignment (HTF bias neutral — not confirmed, not a veto; not the EMA50/200 gate)':'Elliott MTF structure alignment (weighted TF bias — not the EMA50/200 gate)');
   // Conflict cap: an 85 with most TFs opposed is impossible by construction.
   let scoreCap=100;
   if(mtf.available&&mtf.state==='CONFLICTING')scoreCap=49;
@@ -898,12 +962,6 @@ function analyze(inputCandles,opts={}){
   if(a>0&&price>0&&a/price>0.03)volatilityWarnings.push('Extreme volatility: ATR > 3% of price');
   const atrFloorPct=opts.atrFloorPct!=null?opts.atrFloorPct:0.02;
   if(a>0&&price>0&&a/price*100<atrFloorPct)volatilityWarnings.push('Very low volatility: ATR < '+atrFloorPct+'% of price');
-  const legacy=opts.rules==='legacy';
-  /* SPEC PATH: six conditions exhaustive. Confluence score and Elliott
-     validity are informational only — adding them as extra gates would
-     change the specification quietly, so they do not block a signal. */
-  const spec=legacy?null:specAnalyze(candles,{...opts,tf:opts.tf||tfFromMs(opts.tfMs),
-    biasSign:dirSign||(bias>=0?1:-1)});
   const gates=legacy?confirmationGates(candles,pa,dirSign||(bias>=0?1:-1),opts):spec.gates;
   const gatesPass=legacy||spec.gatesPass;
   for(const g of gates)note(g.pass,'Entry condition — '+g.name+': '+g.label);
@@ -971,7 +1029,7 @@ function analyze(inputCandles,opts={}){
     {name:'Fibonacci consistent',pass:nearFib.length>=1},
     {name:'Price action supports scenario',pass:!!pa.bos||!!pa.choch||pa.patterns.length>0},
     {name:'SMC confirmation present',pass:smcAligned},
-    {name:'Timeframes aligned (weighted, HTF-gated)',pass:mtf.available?mtf.state==='ALIGNED'&&mtf.htfGatePass:(!!opts.htfBias&&!!direction&&opts.htfBias===dirSign)},
+    {name:'Elliott MTF structure alignment (weighted TF bias, not EMA50/200 gate)',pass:mtf.available?mtf.state==='ALIGNED'&&mtf.htfGatePass:(!!opts.htfBias&&!!direction&&opts.htfBias===dirSign)},
     {name:'Levels from real market data',pass:true},
     {name:'Closed candles only (forming candle excluded)',pass:true},
     {name:'Feed fresh enough for signals',pass:!feed||feed.signalAllowed},
@@ -1436,7 +1494,7 @@ function brokerGap(o={}){
       ?'⚠ Feed gap is wider than the spread you would pay — our price is not your price. Do not enter at the app entry without checking your broker price.'
       :'Feed gap is within the spread you would pay, but our price is still not your broker price — confirm on MT5 before entering.'};}
 
-global.EWEngine={analyze,backtest,specAnalyze,specLevels,detectBOS,costModel,costGateCheck,COST_GATE_MULTIPLE,aggregateCandles,HTF_MAP,BOS_MAX_AGE_BARS,confirmationGates,rsi,adx,classifyFeed,normalizeQuote,decimalsForSymbol,sessionInfo,validateWaveCandidate,pivotOverlapRatio,mtfMatrix,dynamicLevels,verificationGate,auditNonRepainting,MTF_WEIGHTS,layoutLabels,sanitizeCandles,visibleScale,defaultViewCount,candleBodyWidth,makeTransform,panOffset,zoomCount,anchoredZoomOffset,pinchZoom,priceScaleZoom,timeAxisLabels,declutterZones,lotSize,pipSizeOf,pivots,significantPivots,validateImpulse,
+global.EWEngine={analyze,backtest,specAnalyze,specLevels,detectBOS,costModel,costGateCheck,COST_GATE_MULTIPLE,aggregateCandles,htfEmaTrend,TF_MS_ENGINE,HTF_MAP,BOS_MAX_AGE_BARS,confirmationGates,rsi,adx,classifyFeed,normalizeQuote,decimalsForSymbol,sessionInfo,validateWaveCandidate,pivotOverlapRatio,mtfMatrix,dynamicLevels,verificationGate,auditNonRepainting,MTF_WEIGHTS,layoutLabels,sanitizeCandles,visibleScale,defaultViewCount,candleBodyWidth,makeTransform,panOffset,zoomCount,anchoredZoomOffset,pinchZoom,priceScaleZoom,timeAxisLabels,declutterZones,lotSize,pipSizeOf,pivots,significantPivots,validateImpulse,
   classifyCorrection,priceAction,smc,fibonacci,atr,fmt,FIB,makeTtlCache,mergeCandles,trimCandle,SCALP_ATR_FLOOR_PCT,scalpAtrFloorPct,scalpingGates,
   SIGNAL_VALIDITY_MS,signalValidityMs,signalTolerancePct,signalValidity,brokerGap,isScalpTf};
 if(typeof module!=='undefined')module.exports=global.EWEngine;
