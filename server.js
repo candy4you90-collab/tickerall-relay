@@ -17,6 +17,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createWatcher, watcherConfig, ENGINE_HASH } = require('./watcher.js');
+const { createDemoFutures, demoFuturesConfig } = require('./demo-futures-watcher.js');
 
 const TICKERALL_BASE = 'https://api.tickerall.com';
 const TICKERALL_WS = 'wss://api.tickerall.com/v1/stream';
@@ -52,6 +53,7 @@ function config(env = process.env) {
       ? 168 : Math.max(0, Number(env.HISTORY_SEED_HOURS) || 0),
   };
   cfg.watcher = watcherConfig(env, cfg.symbols);
+  cfg.demoFutures = demoFuturesConfig(env);
   return cfg;
 }
 
@@ -959,6 +961,8 @@ function createServer(cfg, deps = {}) {
                 reason: (cfg.watcher && cfg.watcher.reason) ||
                   'watcher not started',
                 engineHash: ENGINE_HASH },
+          demoFutures: state.demoFutures ? state.demoFutures.health()
+            : { enabled: false, reason: 'demo futures watcher not started' },
           configured: {
             key: !!cfg.key,
             accountId: !!cfg.accountId,
@@ -1139,7 +1143,9 @@ function main() {
     log('listening on port', cfg.port, 'symbols:', cfg.symbols.join(','));
   });
   connectStream(cfg);
+  state.demoFutures = createDemoFutures(cfg.demoFutures, { log, logError });
   state.watcher.start();
+  state.demoFutures.start();
   // Fill pre-boot gaps from upstream M1 candles in the background.
   seedHistory(cfg).catch((e) => log('history seed error:', scrub(e.message, cfg)));
 
@@ -1147,6 +1153,7 @@ function main() {
     log('shutdown', signal);
     state.stopping = true;
     if (state.watcher) state.watcher.stop();
+    if (state.demoFutures) state.demoFutures.stop();
     if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
     try { if (state.ws) state.ws.close(); } catch {}
     server.close(() => process.exit(0));
